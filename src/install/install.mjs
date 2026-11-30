@@ -143,6 +143,8 @@ export const GLOBAL_CONFIG_DEFAULTS = {
   // tool path that awaits forever must not hold a workspace indefinitely.
   stall_timeout_seconds: 600,
   codex_session_max_turns: 48,
+  codex_wake_strategy: 'auto_finish',
+  codex_wake_interval_seconds: 120,
   hub_url: 'http://127.0.0.1:3080',
   // auto = orchestrator picks the tier; flash-only / pro-only clamp every
   // dispatch to one tier at the tool layer regardless of what was requested.
@@ -232,6 +234,16 @@ export function applyGlobalConfigPatch(current, patch) {
   };
   for (const [k, v] of Object.entries(patch ?? {})) {
     if (v === undefined || !Object.hasOwn(GLOBAL_CONFIG_DEFAULTS, k)) continue;
+    if (k === 'codex_wake_strategy' && v !== 'auto_finish' && v !== 'quiet') {
+      const error = new Error('codex_wake_strategy must be auto_finish or quiet');
+      error.status = 400;
+      throw error;
+    }
+    if (k === 'codex_wake_interval_seconds' && (!Number.isInteger(v) || v < 30 || v > 120)) {
+      const error = new Error('codex_wake_interval_seconds must be an integer in 30..120');
+      error.status = 400;
+      throw error;
+    }
     if (shapes[k] === 'array' && !Array.isArray(v)) {
       const error = new Error(`${k} must be an array`); error.status = 400; throw error;
     }

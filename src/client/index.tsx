@@ -142,9 +142,12 @@ const COPY = {
     keySet: '已配置', keyPlaceholder: 'sk-…（留空则不发送 Authorization）',
     addModelTip: '添加模型到列表', removeModelTip: '从列表移除当前模型', modelPlaceholder: '模型 id，回车确认',
     capVision: '视觉', capImagegen: '生图',
-    groupDispatch: '派发', groupRuntime: '运行', groupMultimodal: '多模态',
+    groupDispatch: '派发', groupRuntime: '运行设置', groupMultimodal: '多模态',
     cardDispatch: { t: '派发策略', d: 'orchestrator 未指定时的档位与推理强度，以及档位约束、失败升档与两档各自挂载的 Agent 预设。' },
     cardRuntime: { t: '执行与连接', d: 'worker 会话跑在本实例内还是独立进程，单个任务的超时上限，以及 CC / Codex 探测本实例的地址。' },
+    cardWake: { t: 'Codex 唤醒策略', d: '保存后从下一次派发生效。' },
+    wakeAuto: '自动收尾', wakeQuiet: '后台派发', wakeInterval: '检查间隔（秒）',
+    wakeInvalid: '请输入 30–120 之间的整数。',
     cardMM: { t: '视觉与生图', d: '给纯文本的 DSH 模型借来眼睛和画笔：describe_image、会话贴图转写与 generate_image 都用这里的设置。' },
     cardCustomProv: { t: '自定义 Provider', d: '接入自己的 API 或本地命令；保存后会出现在上面的视觉 / 生图 provider 选择里。' },
     modeDesc: { hub: 'hub · 默认（在 DSH 内运行）', auto: 'auto · 回退独立进程（需源码依赖）', standalone: 'standalone · 独立进程（需源码依赖）' },
@@ -251,6 +254,9 @@ const COPY = {
     groupDispatch: 'Dispatch', groupRuntime: 'Runtime', groupMultimodal: 'Multimodal',
     cardDispatch: { t: 'Dispatch policy', d: 'Tier and effort used when the orchestrator names none, plus tier clamping, failure escalation and the Agent preset mounted per tier.' },
     cardRuntime: { t: 'Execution & connection', d: 'Whether worker sessions run inside this instance or a separate process, the per-job timeout, and the address CC / Codex probes.' },
+    cardWake: { t: 'Codex wake strategy', d: 'Changes take effect on the next dispatch.' },
+    wakeAuto: 'Auto-finish', wakeQuiet: 'Background dispatch', wakeInterval: 'Check interval (seconds)',
+    wakeInvalid: 'Enter a whole number from 30 to 120.',
     cardMM: { t: 'Vision & image generation', d: "Lends the harness's text-only models eyes and a brush: describe_image, pasted-image transcription and generate_image all use these settings." },
     cardCustomProv: { t: 'Custom providers', d: 'Bring your own API or local command; saved providers appear in the vision / image-gen selects above.' },
     modeDesc: { hub: 'hub · default (runs inside DSH)', auto: 'auto · fall back to standalone (source checkout)', standalone: 'standalone (source checkout)' },
@@ -491,6 +497,10 @@ function WorkersPanel({ ctx }: { ctx: any }) {
   const [status, setStatus] = useState<any>(null);
   const [config, setConfig] = useState<any>(null);
   const [timeoutDraft, setTimeoutDraft] = useState<string | null>(null);
+  const [wakeStrategyDraft, setWakeStrategyDraft] = useState<string | null>(null);
+  const [wakeIntervalDraft, setWakeIntervalDraft] = useState<string | null>(null);
+  const [wakeSaving, setWakeSaving] = useState(false);
+  const [wakeNotice, setWakeNotice] = useState('');
   const [hubDraft, setHubDraft] = useState<string | null>(null);
   const [loadError, setLoadError] = useState('');
   const [dynModels, setDynModels] = useState<Record<string, Array<{ value: string; label?: string }>>>({});
@@ -751,13 +761,14 @@ function WorkersPanel({ ctx }: { ctx: any }) {
     } finally { setBusy(false); }
   }, [post, get, copy]);
 
-  const applyPatch = useCallback((patch: Record<string, any>): Promise<boolean> => {
+  const applyPatch = useCallback((patch: Record<string, any>, onResult?: (message: string) => void): Promise<boolean> => {
     configEpoch.current++;
     // Serialize writes so rapid edits cannot be persisted out of order. The
     // optimistic UI is reconciled with the server after every failed write.
     const save = configSaveQueue.current.then(() => persistConfigPatch(patch, {
       post, get, onConfig: (next) => { configEpoch.current++; setConfig(next); },
       onNotice: (message: string) => {
+        if (onResult) { onResult(message); return; }
         if (noticeTimer.current) clearTimeout(noticeTimer.current);
         setNotice(message);
         if (message === copy.saved) noticeTimer.current = setTimeout(() => setNotice(''), 1500);
@@ -767,6 +778,26 @@ function WorkersPanel({ ctx }: { ctx: any }) {
     configSaveQueue.current = save;
     return save;
   }, [post, get, copy]);
+  const configuredWakeInterval = config?.codex_wake_interval_seconds;
+  const savedWakeInterval = Number.isInteger(configuredWakeInterval) && configuredWakeInterval >= 30 && configuredWakeInterval <= 120
+    ? configuredWakeInterval : 120;
+  const savedWakeStrategy = config?.codex_wake_strategy === 'quiet' ? 'quiet' : 'auto_finish';
+  const wakeStrategy = wakeStrategyDraft ?? savedWakeStrategy;
+  const wakeInterval = wakeStrategy === 'quiet' ? savedWakeInterval : wakeIntervalDraft ?? savedWakeInterval;
+  const wakeSeconds = Number(wakeInterval);
+  const wakeValid = Number.isInteger(wakeSeconds) && wakeSeconds >= 30 && wakeSeconds <= 120;
+  async function saveWakeSettings() {
+    if (!wakeValid || wakeSaving) return;
+    setWakeSaving(true);
+    setWakeNotice('');
+    try {
+      await applyPatch({ codex_wake_strategy: wakeStrategy, codex_wake_interval_seconds: wakeSeconds }, setWakeNotice);
+      setWakeStrategyDraft(null);
+      setWakeIntervalDraft(null);
+    } finally {
+      setWakeSaving(false);
+    }
+  }
   const loadHistory = useCallback(() => {
     const seq = ++historySeq.current;
     setHistoryLoading(true);
@@ -1304,6 +1335,29 @@ function WorkersPanel({ ctx }: { ctx: any }) {
               onChange={(e) => setHubDraft(e.target.value)}
               onBlur={() => { const value = hubDraft ?? config.hub_url; setHubDraft(null); void applyPatch({ hub_url: value }); }}
               onKeyDown={(e: any) => { if (e.key === 'Enter') e.currentTarget.blur(); }} /></label>
+        </>))}
+
+        {block(copy.cardWake, (<>
+          <div style={S.field}>
+            <select aria-label={copy.cardWake.t} style={{ ...S.input, width: '100%' }} value={wakeStrategy} disabled={wakeSaving} onChange={(e) => {
+              setWakeStrategyDraft(e.target.value);
+              setWakeIntervalDraft(null);
+              setWakeNotice('');
+            }}>
+              <option value="auto_finish">{copy.wakeAuto}</option>
+              <option value="quiet">{copy.wakeQuiet}</option>
+            </select>
+          </div>
+          {wakeStrategy === 'auto_finish' && <label style={S.field}><span style={S.fieldLabel}>{copy.wakeInterval}</span>
+            <input style={{ ...S.input, width: '100%', boxSizing: 'border-box' }} type="number" min={30} max={120} step={1}
+              value={wakeInterval} disabled={wakeSaving} aria-invalid={!wakeValid}
+              onChange={(e) => { setWakeIntervalDraft(e.target.value); setWakeNotice(''); }} />
+            {!wakeValid && <span role="alert">{copy.wakeInvalid}</span>}
+          </label>}
+          <div><button type="button" style={S.btn} disabled={wakeSaving || !wakeValid ||
+            (wakeStrategy === savedWakeStrategy && wakeSeconds === savedWakeInterval)}
+            onClick={() => { void saveWakeSettings(); }}>{copy.save}</button></div>
+          {wakeNotice && <div role="status" style={{ gridColumn: '1 / -1', fontSize: 12 }}>{wakeNotice}</div>}
         </>))}
 
         <div style={S.group}>{copy.groupMultimodal}</div>

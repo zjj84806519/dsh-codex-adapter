@@ -26,19 +26,24 @@ function safeId(id) {
 }
 
 export async function hubAvailable() {
-  if (Date.now() - lastProbe.at < 10_000) return lastProbe.ok;
+  const base = apiBase();
+  if (lastProbe.base === base && Date.now() - lastProbe.at < 10_000) return lastProbe.ok;
   try {
     const token = readHubToken();
-    const res = await fetch(`${apiBase()}/ping`, {
+    const res = await fetch(`${base}/ping`, {
       signal: AbortSignal.timeout(800),
       ...(token ? { headers: { 'x-dsh-adapter-token': token } } : {}),
     });
     const body = await res.json();
-    lastProbe = { at: Date.now(), ok: res.ok && body?.service === 'dsh-adapter-hub' };
+    lastProbe = { base, at: Date.now(), ok: res.ok && body?.service === 'dsh-adapter-hub', sharedQueue: body?.shared_queue === true };
   } catch {
-    lastProbe = { at: Date.now(), ok: false };
+    lastProbe = { base, at: Date.now(), ok: false };
   }
   return lastProbe.ok;
+}
+
+export async function hubSupportsSharedQueue() {
+  return (await hubAvailable()) && lastProbe.sharedQueue === true;
 }
 
 async function call(path, init) {
@@ -96,7 +101,7 @@ export const hub = {
       const job = body.job;
       // A foreign shard snapshot is immutable from this process; waiting again
       // would busy-loop until the whole budget expired.
-      if (body.foreign || job.status !== 'running' || waitSeconds <= 0 || Date.now() >= deadline) return job;
+      if (body.foreign || (job.status !== 'running' && job.status !== 'queued') || waitSeconds <= 0 || Date.now() >= deadline) return job;
     }
   },
   cancel: (id) => call(`/jobs/${safeId(id)}/cancel`, { method: 'POST' }).then((b) => b.job),

@@ -18,8 +18,12 @@
  * @param {{provider?: string, model?: string}} [spec.binding] tier route
  * @param {{chain: unknown[], depth: number}|null} [spec.origin] origin guard hop
  * @param {boolean} [spec.allowConcurrentCwd] explicit read-only fan-out
+ * @param {string} [spec.codexThreadId] root Codex chat id
+ * @param {boolean} [spec.newSession] rotate the current DSH session
+ * @param {boolean} [spec.queueShared] enqueue asynchronous shared work in the hub
+ * @param {boolean} [spec.hubManagesCwd] acquire the workspace lock in the hub
  */
-export function hubSpawnSpec({ task, tier, effort, cwd, source, preset, timeoutSeconds, binding, origin, allowConcurrentCwd }) {
+export function hubSpawnSpec({ task, tier, effort, cwd, source, preset, timeoutSeconds, binding, origin, allowConcurrentCwd, codexThreadId, newSession, queueShared, hubManagesCwd }) {
   // A config file edited by hand may carry "1800"; accept that, but never
   // undefined/NaN/0 (the bug this builder exists to prevent).
   const seconds = typeof timeoutSeconds === 'number' ? timeoutSeconds : Number(timeoutSeconds);
@@ -37,5 +41,9 @@ export function hubSpawnSpec({ task, tier, effort, cwd, source, preset, timeoutS
     ...(binding ?? {}),
     ...(origin ? { origin_chain: origin.chain, origin_depth: origin.depth } : {}),
     ...(allowConcurrentCwd ? { allow_concurrent_cwd: true } : {}),
+    ...(codexThreadId ? { codex_thread_id: codexThreadId } : {}),
+    ...(newSession ? { new_session: true } : {}),
+    ...(queueShared ? { queue_shared: true } : {}),
+    ...(hubManagesCwd ? { hub_manages_cwd: true } : {}),
   };
 }

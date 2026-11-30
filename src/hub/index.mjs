@@ -7,12 +7,18 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { isAbsoluteCwd, canonicalCwd } from '../paths.mjs';
+import { acquireCwdLock, CwdLockError } from '../cwd-lock.mjs';
 import { createShardWriter, readMergedStatus } from '../status-shard.mjs';
 import { procAlive, killWorkerProcess, parsePid, ProcKillRefused } from '../proc-kill.mjs';
 import { installWorkerQuestionHandoff } from '../worker-question.mjs';
 import { appendHistory, backfillHistory, historyStats, readHistory, readHistoryIds } from '../history.mjs';
 import { DEFAULT_STALL_SECONDS, jobProblem, quietSeconds } from '../job-watchdog.mjs';
 import { prepareSandboxTemp } from '../sandbox-temp.mjs';
+import {
+  contextLimitExceeded, normalizeChatThreadId, readSharedSession,
+  sharedSessionMaxTurns, writeSharedSession,
+} from '../shared-sessions.mjs';
+import { wrapWorkerSessionHandle } from '../session-visibility.mjs';
 
 
 /** One readable line per session event, kept in a small per-job ring so a
@@ -153,6 +159,18 @@ export class WorkerRegistry {
     this.jobs = new Map();
     this.nextId = 1;
     this.shard = shard;
+    // chat id -> job id. A chat's dispatches share ONE real DSH session, so at
+    // most one job may attach to that session at a time — including when the
+    // caller passed allow_concurrent_cwd (that only relaxes the cwd lock).
+    this.chatLocks = new Map();
+    // chat id -> [queued job], FIFO. A queue_shared dispatch waits here until
+    // the chat's previous job has flushed AND disposed its runtime; only then
+    // may the next one attach to the same shared session.
+    this.chatQueues = new Map();
+    // Chats with an activation in flight (one drainer at a time, so two
+    // releases cannot activate the same head twice).
+    this.draining = new Set();
+    this.disposed = false;
   }
 
   view(job, withResult = false) {
@@ -166,7 +184,21 @@ export class WorkerRegistry {
       deadlineAt: job.deadlineAt ?? null, staleSeconds: quietSeconds(job),
       eventSeq: job.eventSeq ?? 0, events: (job.events ?? []).slice(-12),
       disposing: job.disposing === true,
+      ...(job.status === 'queued' ? {
+        queue: {
+          position: this.queuePosition(job),
+          queuedAt: job.queuedAt ?? null,
+          ...(job.blockedAt === undefined ? {} : { blocked_at: job.blockedAt }),
+        },
+      } : {}),
       ...(job.questions === undefined ? {} : { questions: job.questions }),
+      // Shared-session facts, present only for Codex-chat dispatches: which chat
+      // this job belongs to, whether it resumed the chat's session or created
+      // one, and how many dispatches that session has now carried.
+      ...(job.codexThreadId === undefined ? {} : {
+        codex_thread_id: job.codexThreadId,
+        shared_session: { action: job.sessionAction ?? null, mode: job.sessionMode ?? null, turns: job.sessionTurns ?? null },
+      }),
     };
     if (withResult) {
       v.result = job.result; v.error = job.error; v.stopReason = job.stopReason;
@@ -332,7 +364,246 @@ export class WorkerRegistry {
     return { binding: bound, effort };
   }
 
-  async spawn({ task, tier = 'flash', effort = 'max', cwd, source = 'api', provider, model, preset, timeout_seconds, allow_concurrent_cwd: allowConcurrentCwd = false }) {
+  // ---------- shared-chat FIFO queue (queue_shared) ----------
+
+  /** The queued entry's position in its chat's FIFO (1-based; 0 when gone). */
+  queuePosition(job) {
+    const queue = this.chatQueues.get(job?.codexThreadId);
+    if (queue === undefined) return 0;
+    const at = queue.indexOf(job);
+    return at === -1 ? 0 : at + 1;
+  }
+
+  /** Claim a chat for one job (idempotent; the job id is the ownership token). */
+  claimChat(chatId, job) {
+    if (chatId === undefined || job === undefined) return;
+    this.chatLocks.set(chatId, job.id);
+  }
+
+  /** Drop one job from its chat's queue (cancel/dispose), keeping FIFO order. */
+  dequeue(job) {
+    const chatId = job?.codexThreadId;
+    if (chatId === undefined) return false;
+    const queue = this.chatQueues.get(chatId);
+    if (queue === undefined) return false;
+    const at = queue.indexOf(job);
+    if (at === -1) return false;
+    queue.splice(at, 1);
+    if (queue.length === 0) this.chatQueues.delete(chatId);
+    return true;
+  }
+
+  /** Put a queued entry back at the head (a workspace conflict is not a failure). */
+  requeue(job) {
+    const chatId = job?.codexThreadId;
+    if (chatId === undefined) return;
+    const queue = this.chatQueues.get(chatId) ?? [];
+    if (!queue.includes(job)) queue.unshift(job);
+    this.chatQueues.set(chatId, queue);
+    job.status = 'queued';
+    job.endedAt = null;
+    job.handle = null;
+    job.disposing = false;
+    job.runSettled = false;
+  }
+
+  /**
+   * Enqueue a dispatch as the next FIFO entry of its codex chat. Nothing is
+   * started here: the id, status 'queued' and waiter list handed out now are
+   * the same ones the activation keeps, and only activation picks the session
+   * (the chat's shared session may rotate while this entry waits).
+   *
+   * @param {object} spec spawn() arguments (validated here)
+   * @returns the queued job, already registered in this.jobs
+   */
+  enqueueShared(spec = {}) {
+    if (this.disposed) throw new Error('DSH Hub is shutting down');
+    const task = spec?.task;
+    if (typeof task !== 'string' || task.trim() === '') throw new Error('task must be a non-empty string');
+    const tier = spec?.tier ?? 'flash';
+    if (!TIERS.includes(tier)) throw new Error(`unknown tier "${tier}"`);
+    const effort = spec?.effort ?? 'max';
+    if (!['off', 'high', 'max'].includes(effort)) throw new Error(`unknown effort "${effort}"`);
+    if (!isAbsoluteCwd(spec?.cwd)) throw new Error('cwd must be an absolute path');
+    const cwdPath = canonicalCwd(spec.cwd);
+    const chatId = normalizeChatThreadId(
+      typeof spec.codex_thread_id === 'string' && spec.codex_thread_id.trim() !== '' ? spec.codex_thread_id : undefined,
+    );
+    if (chatId === undefined) throw new Error('queue_shared requires a codex_thread_id: the queue is per codex chat');
+    const timeout_seconds = spec?.timeout_seconds;
+    if (timeout_seconds !== undefined) {
+      const n = Number(timeout_seconds);
+      if (!Number.isFinite(n) || n <= 0) throw new Error('timeout_seconds must be a positive number');
+    }
+    const timeoutSec = Number(timeout_seconds) > 0
+      ? Number(timeout_seconds)
+      : (Number(this.getConfig?.().default_timeout_seconds) || 1800);
+    const bound = resolveTierBinding(tier, this.getConfig?.() ?? {});
+    const queuedAt = new Date().toISOString();
+    const job = {
+      id: `hub-${this.nextId++}-${process.pid.toString(36)}-${Date.now().toString(36)}`,
+      // No session yet on purpose: which session this entry joins is decided
+      // when it actually activates.
+      sessionId: null, tier, effort, provider: bound.provider, model: bound.model,
+      task, source: spec?.source ?? 'api', cwd: cwdPath, mode: 'hub', status: 'queued',
+      turn: 0, step: 0, currentTool: null, toolCalls: 0,
+      tokens: { input: 0, output: 0, reasoning: 0 },
+      startedAt: queuedAt, endedAt: null, lastEventAt: null, timeoutSeconds: timeoutSec,
+      deadlineAt: null, result: null, error: null, stopReason: null, handle: null, waiters: [],
+      lastText: '', events: [], eventSeq: 0, disposing: false,
+      queued: true, queuedAt, codexThreadId: chatId,
+      sessionAction: null, sessionMode: null, sessionTurns: null,
+      queue_shared: true, hub_manages_cwd: spec?.hub_manages_cwd === true,
+      // Exactly the dispatch to replay at activation (flags and all).
+      queuedSpec: {
+        task, tier, effort, cwd: spec.cwd, source: spec?.source ?? 'api',
+        provider: spec?.provider, model: spec?.model, preset: spec?.preset,
+        timeout_seconds, allow_concurrent_cwd: spec?.allow_concurrent_cwd === true,
+        codex_thread_id: chatId, new_session: spec?.new_session === true,
+        queue_shared: true, hub_manages_cwd: spec?.hub_manages_cwd === true,
+      },
+    };
+    this.jobs.set(job.id, job);
+    const queue = this.chatQueues.get(chatId) ?? [];
+    queue.push(job);
+    this.chatQueues.set(chatId, queue);
+    this.publish();
+    this.startWatchdog();
+    this.drainChatQueue(chatId);
+    return job;
+  }
+
+  /**
+   * Activate the head of a chat's FIFO once nothing else drives that chat. The
+   * previous job must have flushed AND disposed its runtime — that is exactly
+   * when it releases the chat claim — so a drain never overlaps two writers.
+   * One drainer per chat keeps two release paths from activating one head.
+   */
+  drainChatQueue(chatId) {
+    if (chatId === undefined || this.disposed === true) return;
+    if (this.draining.has(chatId)) return;
+    this.draining.add(chatId);
+    let head;
+    try {
+      for (;;) {
+        const queue = this.chatQueues.get(chatId);
+        if (queue === undefined) break;
+        const next = queue[0];
+        if (next === undefined) { this.chatQueues.delete(chatId); break; }
+        if (next.status !== 'queued') { queue.shift(); continue; }
+        // The previous job is still flushing or disposing: neither a start nor
+        // a failure — its release will drain again.
+        if (this.chatBusy(chatId) !== undefined) break;
+        queue.shift();
+        if (queue.length === 0) this.chatQueues.delete(chatId);
+        head = next;
+        break;
+      }
+    } finally {
+      if (head === undefined) this.draining.delete(chatId);
+    }
+    if (head === undefined) return;
+    void this.activateQueued(chatId, head).then((outcome) => {
+      this.draining.delete(chatId);
+      // A start or a terminal outcome may have advanced the FIFO; a requeued
+      // one must wait (it has its own retry timer), never spin here.
+      if (outcome !== 'queued') this.drainChatQueue(chatId);
+    }, () => { this.draining.delete(chatId); });
+  }
+
+  /** Retry a queued entry whose workspace is still held by another writer. */
+  scheduleQueueRetry(chatId) {
+    if (chatId === undefined || this.disposed === true) return;
+    this.queueTimers ??= new Map();
+    if (this.queueTimers.has(chatId)) return;
+    const timer = setTimeout(() => {
+      this.queueTimers.delete(chatId);
+      if (this.draining.has(chatId)) { this.scheduleQueueRetry(chatId); return; }
+      this.drainChatQueue(chatId);
+    }, 2000);
+    timer.unref?.();
+    this.queueTimers.set(chatId, timer);
+  }
+
+  /**
+   * Start one queued entry. The hub takes the advisory workspace lock here
+   * (queue_shared / hub_manages_cwd), so a workspace another writer still owns
+   * is a retry — the entry stays queued instead of failing or double-writing.
+   * @returns {'running'|'queued'|'failed'|'cancelled'}
+   */
+  async activateQueued(chatId, job) {
+    // Another entry already drives this chat (claimed before its runtime
+    // exists): activation is a no-op, not a failure — its release drains again.
+    if (this.chatBusy(chatId, job) !== undefined) {
+      this.requeue(job);
+      return 'queued';
+    }
+    // A cancel that landed in the same tick wins over activation.
+    if (job.status !== 'queued') return 'cancelled';
+    let cwdLock;
+    if (job.queuedSpec?.allow_concurrent_cwd !== true) {
+      try {
+        cwdLock = acquireCwdLock({ cwd: job.cwd, jobId: job.id, backend: 'hub', mode: 'hub', startedAt: new Date().toISOString() });
+      } catch (err) {
+        if (!(err instanceof CwdLockError)) {
+          this.failQueued(job, err);
+          return 'failed';
+        }
+        job.error = err?.message ?? String(err);
+        job.blockedAt = new Date().toISOString();
+        this.requeue(job);
+        this.publish();
+        this.scheduleQueueRetry(chatId);
+        return 'queued';
+      }
+    }
+    job.cwdLock = cwdLock;
+    // Mark the activation window: the chat is claimed before the runtime
+    // exists, so jobHoldsChat() must keep a second writer out for this span.
+    job.activating = true;
+    this.claimChat(chatId, job);
+    try {
+      await this.spawn(job.queuedSpec, job);
+      return 'running';
+    } catch (err) {
+      try { cwdLock?.release?.(); } catch { /* best effort */ }
+      job.cwdLock = undefined;
+      this.releaseChatFor(job);
+      if (err?.code === 'E_CWD_BUSY') {
+        job.error = err?.message ?? String(err);
+        job.blockedAt = new Date().toISOString();
+        this.requeue(job);
+        this.publish();
+        this.scheduleQueueRetry(chatId);
+        return 'queued';
+      }
+      if (err?.code === 'E_QUEUE_CANCELLED') return 'cancelled';
+      this.failQueued(job, err);
+      return 'failed';
+    } finally {
+      job.activating = false;
+    }
+  }
+
+  /** Terminate a queued entry that could not be activated at all. */
+  failQueued(job, err) {
+    this.dequeue(job);
+    job.status = 'failed';
+    job.error = err?.message ?? String(err);
+    job.endedAt = new Date().toISOString();
+    job.disposing = false;
+    job.runSettled = true;
+    this.publish();
+    for (const w of job.waiters.splice(0)) w();
+  }
+
+  async spawn({
+    task, tier = 'flash', effort = 'max', cwd, source = 'api', provider, model, preset, timeout_seconds,
+    allow_concurrent_cwd: allowConcurrentCwd = false, codex_thread_id: codexThreadIdArg,
+    new_session: newSessionArg = false, queue_shared: queueSharedArg = false,
+    hub_manages_cwd: hubManagesCwdArg = false,
+  }, queuedJob) {
+    if (this.disposed) throw new Error('DSH Hub is shutting down');
     if (typeof task !== 'string' || task.trim() === '') {
       throw new Error('task must be a non-empty string');
     }
@@ -344,6 +615,41 @@ export class WorkerRegistry {
       const n = Number(timeout_seconds);
       if (!Number.isFinite(n) || n <= 0) throw new Error('timeout_seconds must be a positive number');
     }
+    // One canonical form for the job, the advisory lock and the workspace
+    // lookup: D:/x and D:\x must map to the same workspace on Windows.
+    const cwdPath = canonicalCwd(cwd);
+    // Codex-chat dispatch: one chat continues ONE real DSH session, so a Flash
+    // call and a later Pro call see the same transcript while each keeps its
+    // own job id and its own model selection. A call without codex_thread_id
+    // behaves exactly as before (a fresh session per job).
+    const newSession = newSessionArg === true;
+    const rawChatId = typeof codexThreadIdArg === 'string' && codexThreadIdArg.trim() !== '' ? codexThreadIdArg : undefined;
+    const chatId = normalizeChatThreadId(rawChatId);
+    if (rawChatId !== undefined && chatId === undefined) throw new Error('codex_thread_id must be a UUID');
+    // queue_shared: enqueue behind this chat's previous dispatch instead of
+    // refusing (or racing) on the shared session. The entry keeps its own id
+    // and waiters while it waits; activation calls back into spawn.
+    if (queueSharedArg === true && queuedJob === undefined) {
+      if (chatId === undefined) throw new Error('queue_shared requires a codex_thread_id: the queue is per codex chat');
+      return this.enqueueShared({
+        task, tier, effort, cwd, source, provider, model, preset, timeout_seconds,
+        allow_concurrent_cwd: allowConcurrentCwd, codex_thread_id: codexThreadIdArg,
+        new_session: newSessionArg, queue_shared: true, hub_manages_cwd: hubManagesCwdArg,
+      });
+    }
+    // A cancelled entry must not come back to life when cancel landed between
+    // the activation claim and this point.
+    if (queuedJob !== undefined && queuedJob.status !== 'queued') {
+      const error = new Error('this queued dispatch was cancelled before it started');
+      error.code = 'E_QUEUE_CANCELLED';
+      throw error;
+    }
+    // The hub owns the workspace lock for a managed dispatch (queue_shared /
+    // hub_manages_cwd): taken at the real spawn, released when the run chain
+    // settles, and that release drains the queues again. A queued entry already
+    // holds its lock from the activation (acquiring twice would self-conflict).
+    const manageCwd = queuedJob !== undefined || hubManagesCwdArg === true || queueSharedArg === true;
+    let spawnCwdLock = queuedJob?.cwdLock;
     // An explicit {provider, model} from the caller wins (the MCP process owns
     // session-level overrides, exactly as it does for presets); otherwise the
     // hub's own stored config decides, and failing that the tier default.
@@ -366,38 +672,128 @@ export class WorkerRegistry {
     }
     const resolvedProvider = typeof provider === 'string' && provider.trim() !== '' ? provider.trim() : bound.provider;
     const resolvedModel = typeof model === 'string' && model.trim() !== '' ? model.trim() : bound.model;
-    // One canonical form for the job, the advisory lock and the workspace
-    // lookup: D:/x and D:\x must map to the same workspace on Windows.
-    const cwdPath = canonicalCwd(cwd);
+    // A managed dispatch already holds the workspace's advisory lock, so this
+    // in-memory guard only has to refuse a LEGACY running job (one that never
+    // took the lock). It is a retryable conflict there, not a caller error, so
+    // the queued drain can wait for it instead of failing the entry.
+    const cwdHolderError = (holder) => {
+      // Nothing started, so the lock this dispatch took must not outlive it.
+      try { spawnCwdLock?.release?.(); } catch { /* best effort */ }
+      spawnCwdLock = undefined;
+      const error = new Error(`workspace ${cwdPath} is already held by running job ${holder.id}`);
+      error.code = manageCwd ? 'E_CWD_BUSY' : undefined;
+      error.holder = { cwd: cwdPath, jobId: holder.id };
+      return error;
+    };
     if (!allowConcurrentCwd) {
       const holder = [...this.jobs.values()].find((j) => j.status === 'running' && j.cwd === cwdPath);
-      if (holder) throw new Error(`workspace ${cwdPath} is already held by running job ${holder.id}`);
+      if (holder) throw cwdHolderError(holder);
     }
+    // A chat's session can only be driven by one agent at a time. This guard is
+    // independent of the cwd lock above: allow_concurrent_cwd relaxes the
+    // workspace guardrail, never this one, because two writers on one session
+    // interleave turns in the same transcript. A queued entry's activation is
+    // the caller's own claim, so it does not block itself.
+    if (chatId !== undefined) this.assertChatIdle(chatId, queuedJob);
     await this.ctx.get('loader')?.await();
 
-    const id = `hub-${this.nextId++}-${process.pid.toString(36)}-${Date.now().toString(36)}`;
-    const sessionId = `session-${randomUUID()}`;
+    // The loader await yields: re-check the cwd lock we just passed. Another
+    // dispatch may have claimed the same workspace while plugins loaded, and
+    // the pre-await check alone would then let two writers into one repo.
+    if (!allowConcurrentCwd) {
+      const holder = [...this.jobs.values()].find((j) => j.status === 'running' && j.cwd === cwdPath);
+      if (holder) throw cwdHolderError(holder);
+    }
+    let sharedPlan;
+    try {
+      if (chatId !== undefined) {
+        this.assertChatIdle(chatId, queuedJob);
+        sharedPlan = this.planSharedSession(chatId, cwdPath, newSession, sharedSessionMaxTurns(tierConfig));
+        if (sharedPlan.action === 'resume') this.assertSessionUnattached(sharedPlan.sessionId);
+      }
+    } catch (err) {
+      // Preflight refused this dispatch after the managed lock was taken and
+      // before any job exists: hand the workspace back instead of leaking it.
+      try { spawnCwdLock?.release?.(); } catch { /* best effort */ }
+      throw err;
+    }
+
+    // A queued entry that a cancel settled while this spawn was awaiting the
+    // loader/shared-plan must not be revived: the hub already told its waiters
+    // it was cancelled and released the workspace on its behalf.
+    if (queuedJob !== undefined && (queuedJob.cancelled === true || queuedJob.status !== 'queued')) {
+      try { spawnCwdLock?.release?.(); } catch { /* best effort */ }
+      this.releaseChatFor(queuedJob);
+      const error = new Error('this queued dispatch was cancelled before it started');
+      error.code = 'E_QUEUE_CANCELLED';
+      throw error;
+    }
+    // A queued entry keeps the id, status and waiters it was handed at enqueue
+    // time; only the runtime facts (session, model, deadline) are decided now.
+    const id = queuedJob?.id ?? `hub-${this.nextId++}-${process.pid.toString(36)}-${Date.now().toString(36)}`;
+    if (this.disposed) throw new Error('DSH Hub is shutting down');
+    if (manageCwd && spawnCwdLock === undefined && !allowConcurrentCwd) {
+      try {
+        spawnCwdLock = acquireCwdLock({
+          cwd: cwdPath, jobId: id, backend: 'hub', mode: 'hub',
+          startedAt: new Date().toISOString(),
+        });
+      } catch (err) {
+        const error = new Error(err?.message ?? String(err));
+        if (err instanceof CwdLockError) error.code = 'E_CWD_BUSY';
+        error.holder = err?.holder;
+        throw error;
+      }
+    }
+    const sessionId = sharedPlan?.sessionId ?? `session-${randomUUID()}`;
     const timeoutSec = Number(timeout_seconds) > 0
       ? Number(timeout_seconds)
       : (Number(this.getConfig?.().default_timeout_seconds) || 1800);
     const startedAt = new Date().toISOString();
-    const job = {
+    const job = queuedJob ?? {};
+    Object.assign(job, {
       id, sessionId, tier, model: resolvedModel, provider: resolvedProvider, effort: dispatchEffort, task, source, cwd: cwdPath, mode: 'hub',
       status: 'running', turn: 0, step: 0, currentTool: null, toolCalls: 0,
       tokens: { input: 0, output: 0, reasoning: 0 },
       startedAt, endedAt: null, lastEventAt: startedAt, timeoutSeconds: timeoutSec,
       deadlineAt: new Date(Date.now() + timeoutSec * 1000).toISOString(),
-      result: null, error: null, stopReason: null, handle: null, waiters: [],
+      result: null, error: null, stopReason: null, handle: null,
+      waiters: Array.isArray(job.waiters) ? job.waiters : [],
       lastText: '', events: [], eventSeq: 0, disposing: false,
-    };
+      queued: false, runSettled: false, cwdLock: spawnCwdLock,
+      ...(chatId === undefined ? {} : {
+        codexThreadId: chatId,
+        sessionAction: sharedPlan.action,
+        sessionMode: sharedPlan.mode,
+        sessionTurns: sharedPlan.turns,
+      }),
+    });
     const selection = { provider: resolvedProvider, model: resolvedModel, reasoningEffort: dispatchEffort };
     const presets = this.ctx.get('agentPresets');
     const cfg = this.getConfig?.() ?? {};
     const wanted = preset ?? (tier === 'flash' ? cfg.preset_flash : cfg.preset_pro);
-    const presetId = presets === undefined
-      ? undefined
-      : (await presets.resolve(!wanted || wanted === 'default' ? undefined : wanted)).id;
+    // Register the job and claim the chat before the next await: the checks
+    // above are only trustworthy while nothing yields between them and the
+    // claim, otherwise two dispatches could both pass them. A queued entry is
+    // already registered — re-setting it is a no-op that keeps its identity.
     this.jobs.set(id, job);
+    this.claimChat(chatId, job);
+    let presetId;
+    try {
+      presetId = presets === undefined
+        ? undefined
+        : (await presets.resolve(!wanted || wanted === 'default' ? undefined : wanted)).id;
+    } catch (err) {
+      // A resolve failure must not leave a 'running' ghost holding a workspace
+      // and a chat: nothing was started yet, so undo the registration.
+      this.jobs.delete(id);
+      this.releaseChatFor(job);
+      // The runtime was never created, so the managed workspace lock is free.
+      job.cwdLock = undefined;
+      try { spawnCwdLock?.release?.(); } catch { /* best effort */ }
+      this.drainAllQueues();
+      throw err;
+    }
 
     const onEvent = (session, event) => {
       // Late events from a disposed/cancelled session must not revive the live
@@ -433,28 +829,65 @@ export class WorkerRegistry {
       this.publish();
     };
 
-    const run = async () => {
-      const handle = await this.ctx.agents.create({
-        sessionId,
-        meta: { cwd: cwdPath, ...(presetId === undefined ? {} : { agentPreset: presetId }) },
-        agentOptions: {
-          provider: selection.provider,
-          model: selection.model,
-          ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
-        },
-        setup: async (agentCtx) => {
-          installModelSelection(agentCtx, { current: selection, assembled: undefined });
-          if (presets !== undefined) await presets.mount(agentCtx, presetId);
-          // Nobody attends a worker session, so a question would wait forever
-          // (#13). Claim this agent's requests ahead of the Web answerer.
-          installWorkerQuestionHandoff(agentCtx, job, () => this.publish());
-          agentCtx.on('session/event', onEvent);
-          agentCtx.on('agent/error', (payload) => {
-            const err = payload?.error;
-            if (job.status !== 'needs_input') job.error = err?.message ?? String(err);
-          });
-        },
+    // The setup callback is shared by both entry points: ctx.agents.create and
+    // ctx.agents.resume take it identically, so a resumed session re-installs
+    // the same model routing, preset, question handoff and event listeners.
+    const setup = async (agentCtx) => {
+      installModelSelection(agentCtx, { current: selection, assembled: undefined });
+      if (presets !== undefined) await presets.mount(agentCtx, presetId);
+      // Nobody attends a worker session, so a question would wait forever
+      // (#13). Claim this agent's requests ahead of the Web answerer.
+      installWorkerQuestionHandoff(agentCtx, job, () => this.publish());
+      agentCtx.on('session/event', onEvent);
+      agentCtx.on('agent/error', (payload) => {
+        const err = payload?.error;
+        if (job.status !== 'needs_input') job.error = err?.message ?? String(err);
       });
+    };
+    const agentOptions = {
+      provider: selection.provider,
+      model: selection.model,
+      ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
+    };
+
+    const run = async () => {
+      if (job.status !== 'running') return;
+      if (this.disposed) {
+        job.status = 'cancelled';
+        job.stopReason = 'cancelled';
+        return;
+      }
+      // Resuming reuses the chat's existing DSH session (its real transcript);
+      // creating starts a brand-new one. Both carry this call's own model
+      // selection, so a Pro call continuing a Flash session switches route
+      // without losing the history.
+      let handle;
+      if (job.sessionAction === 'resume') {
+        // Re-check as late as possible: between the spawn preflight and here
+        // the chat may have been opened in the Web UI, and a resume would then
+        // attach a second agent to a session the UI is driving.
+        this.assertSessionUnattached(sessionId);
+        try {
+          handle = await this.ctx.agents.resume({ resumeSessionId: sessionId, agentOptions, setup });
+        } catch (err) {
+          job.sessionAction = 'resume-failed';
+          throw new Error(
+            `could not resume the DSH session for this codex chat (${sessionId}): ${err?.message ?? err}. `
+            + 'Retry to keep this session, or pass new_session: true to start a new one.',
+          );
+        }
+      } else {
+        handle = await this.ctx.agents.create({
+          sessionId,
+          meta: { cwd: cwdPath, ...(presetId === undefined ? {} : { agentPreset: presetId }) },
+          agentOptions,
+          setup,
+        });
+      }
+      // Every task path shares one idempotent teardown: cancel, the watchdog
+      // and the normal path all await the same dispose, and the helper restores
+      // the session's cold history row once the runtime is really gone.
+      handle = wrapWorkerSessionHandle(this.ctx, handle, sessionId);
       job.handle = handle;
       if (job.status !== 'running') {
         try { await handle.dispose(); } catch {}
@@ -475,7 +908,7 @@ export class WorkerRegistry {
         // workspace when none exists yet (resolveByPath is exact-match, so a
         // job cwd never inherits a parent directory's workspace).
         const registry = this.ctx.get('workspaceRegistry');
-        if (registry !== undefined) {
+        if (registry !== undefined && job.sessionAction !== 'resume') {
           const ws = (await registry.resolveByPath(cwdPath)) ?? (await registry.create(cwdPath));
           await ws.attachSession(sessionId);
         }
@@ -483,37 +916,64 @@ export class WorkerRegistry {
         this.ctx.logger?.warn?.(`dsh-adapter: workspace attach failed for ${cwdPath}: ${err?.message ?? err}`);
       }
       await handle.agent.whenIdle();
-      if (job.status !== 'running') return;
+      if (job.status !== 'running') { await handle.dispose(); return; }
+      // A resumed session carries its last model in the native projection.
+      // Select the requested tier before DSH prepares the next step.
+      if (job.sessionAction === 'resume') handle.agent.model?.select?.(selection);
+      if (chatId !== undefined && job.sessionAction === 'create') {
+        if (await this.ctx.sessions.flush(handle.agent.session) === false) {
+          throw new Error('DSH session persistence is unavailable');
+        }
+        this.recordSharedSession(chatId, job, 0);
+      }
+      if (job.status !== 'running') { await handle.dispose(); return; }
       handle.agent.followup(userMessage(task));
       await handle.agent.whenIdle();
-      if (job.status === 'running') {
-        job.result = job.lastText ?? '';
-        job.status = job.stopReason === 'completed' ? 'done' : 'failed';
+      const completed = job.stopReason === 'completed';
+      if (job.status === 'running') job.result = job.lastText ?? '';
+      const flushed = await this.ctx.sessions.flush(handle.agent.session);
+      if (chatId !== undefined) {
+        if (flushed === false) throw new Error('DSH session persistence is unavailable');
+        this.recordSharedSession(chatId, job, job.sessionTurns + 1, !completed && contextLimitExceeded(job));
+        await handle.dispose();
+      } else {
+        try { await handle.dispose(); } catch { /* already disposed */ }
       }
-      if (job.status === 'failed' && !job.error) job.error = `turn ended: ${job.stopReason ?? 'unknown'}`;
-      await this.ctx.sessions.flush(handle.agent.session);
-      // Normal completion must dispose the handle too: DSH keeps the agent
-      // registered and its session/listeners alive until dispose(), which is
-      // what unregisters it. Relying on job-map pruning alone would leave one
-      // live agent per completed task in a long-lived host.
-      try { await handle.dispose(); } catch { /* already disposed */ }
+      if (job.status === 'running') {
+        job.status = completed ? 'done' : 'failed';
+        if (!completed) job.error ??= `turn ended: ${job.stopReason ?? 'unknown'}`;
+      }
     };
 
     job.promise = run()
       .catch(async (err) => {
-        if (job.status === 'running') job.status = 'failed';
         job.error = job.error ?? (err?.message ?? String(err));
         // A throw after agents.create (e.g. sessions.flush) must still
         // unregister the agent; the normal path disposes explicitly, but the
         // catch path used to only null the reference.
         const handle = job.handle;
-        if (handle) { try { await handle.dispose(); } catch {} }
+        if (handle) {
+          try { await handle.dispose(); }
+          catch {
+            if (chatId !== undefined && this.ctx.agents.get?.(sessionId)) job.disposing = true;
+          }
+        }
+        if (job.status === 'running') job.status = 'failed';
       })
       .finally(() => {
         job.endedAt = new Date().toISOString();
         job.currentTool = null;
         job.handle = null;
-        if (job.status === 'cancelled') job.disposing = false;
+        if (job.status === 'cancelled' && (!chatId || !this.ctx.agents.get?.(sessionId))) job.disposing = false;
+        // Mark this run chain settled and release the chat only when the
+        // runtime has also stopped: a job still disposing (watchdog, slow
+        // cancel) keeps the chat claimed, and its disposal path releases it.
+        job.runSettled = true;
+        this.maybeReleaseChat(job);
+        // The workspace lock outlives the status flip but not the run chain:
+        // release it here, and only when the runtime also stopped (a job still
+        // disposing keeps the lock; its disposal path releases it).
+        if (job.disposing !== true) this.releaseCwdFor(job);
         this.publish();
         for (const w of job.waiters.splice(0)) w();
       });
@@ -521,6 +981,166 @@ export class WorkerRegistry {
     this.publish();
     this.startWatchdog();
     return job;
+  }
+
+  // ---------- shared Codex-chat sessions ----------
+
+  /**
+   * True while a job may still be reading from or writing to the chat's
+   * session: it is running, its runtime is still disposing, or its run chain
+   * has not finished its flush/bookkeeping yet. Cancel and watchdog can
+   * publish a terminal status before those operations finish.
+   */
+  jobHoldsChat(job) {
+    // A queued entry holds nothing while it waits: it is waiting FOR the chat,
+    // and counting it here would make the queue block its own activation. It
+    // does claim the chat during activation, so the window before its runtime
+    // exists is still closed to a second writer.
+    if (job.status === 'queued') return job.activating === true;
+    return job.status === 'running' || job.disposing === true || job.runSettled !== true;
+  }
+
+  /**
+   * The job from this process still driving the chat's session, if any.
+   * `disposing` counts as busy: the runtime has not stopped writing yet.
+   */
+  chatBusy(chatId, selfJob = undefined) {
+    const holderId = this.chatLocks.get(chatId);
+    if (holderId !== undefined) {
+      const holder = this.jobs.get(holderId);
+      if (holder === undefined) this.chatLocks.delete(chatId); // stale after a restart/prune
+      else if (holder === selfJob) return undefined; // the caller's own claim
+      else if (this.jobHoldsChat(holder)) return holder;
+      else this.chatLocks.delete(chatId);
+    }
+    // Defensive sweep: a job that is live on this chat without the map entry
+    // (e.g. created by an older build) still blocks a second writer.
+    for (const job of this.jobs.values()) {
+      if (job !== selfJob && job.codexThreadId === chatId && this.jobHoldsChat(job)) return job;
+    }
+    return undefined;
+  }
+
+  /** Refuse a second concurrent dispatch onto one chat's shared session. */
+  assertChatIdle(chatId, selfJob = undefined) {
+    const holder = this.chatBusy(chatId, selfJob);
+    if (!holder && selfJob === undefined && this.chatQueues.get(chatId)?.length) {
+      throw new Error(`codex chat ${chatId} has queued jobs on its shared DSH session`);
+    }
+    if (holder === undefined) return;
+    const stuck = holder.status !== 'running';
+    throw new Error(
+      `codex chat ${chatId} already has job ${holder.id} ${stuck ? 'still finishing its shared DSH session (flushing or disposing)' : 'running on its shared DSH session'}; `
+      + (stuck
+        ? 'the runtime has not stopped writing yet, so dispatching again could interleave two writers in one transcript. Retry once it settles.'
+        : 'wait for it to finish or cancel it before dispatching again (allow_concurrent_cwd does not lift this).'),
+    );
+  }
+
+  /** Release the chat claim a given job holds (idempotent, ownership-checked). */
+  releaseChatFor(job) {
+    const chatId = job?.codexThreadId;
+    if (chatId === undefined) return;
+    if (this.chatLocks.get(chatId) === job.id) this.chatLocks.delete(chatId);
+  }
+
+  /**
+   * Release the chat claim only when BOTH conditions hold: the job's run chain
+   * has settled (its flush/bookkeeping finished) and its runtime has stopped
+   * (disposing is false). Called from every path that can complete one of the
+   * two, so whichever finishes last performs the release — and if disposal
+   * never finishes, the claim stays held (fail closed, like the cwd lock).
+   */
+  maybeReleaseChat(job) {
+    if (job?.codexThreadId === undefined) return;
+    if (job.runSettled !== true || job.disposing === true) return;
+    this.releaseChatFor(job);
+    // The chat is free: start its next FIFO entry (a no-op when it is empty).
+    this.drainChatQueue(job.codexThreadId);
+  }
+
+  /**
+   * Refuse to attach to a session the host already has a live agent for. The
+   * chat may be open in the Web UI (or another dispatch may still be tearing
+   * down): two agents writing one session interleave turns and corrupt the
+   * transcript, so this fails closed with an instruction instead of racing.
+   */
+  assertSessionUnattached(sessionId) {
+    const agents = this.ctx?.get?.('agents') ?? this.ctx?.agents;
+    if (typeof agents?.get !== 'function') return;
+    let existing;
+    try { existing = agents.get(sessionId); }
+    catch { return; } // a host that throws for unknown ids is authoritative only when it answers
+    if (existing === undefined || existing === null) return;
+    const error = new Error(
+      `the DSH session for this codex chat (${sessionId}) is currently attached to another live agent `
+      + '(it may be open in the Web UI). Close that session or wait for it to go idle, then dispatch again — '
+      + 'two agents on one session would interleave in the same transcript.',
+    );
+    error.code = 'E_SESSION_ATTACHED';
+    throw error;
+  }
+
+  /**
+   * Decide whether this dispatch creates the chat's session or resumes the
+   * stored one, and name the reason. Rotation is deliberately narrow:
+   *   1. new_session: true — the caller explicitly asked for a fresh session;
+   *   2. the stored session reached codex_session_max_turns (default 48);
+   *   3. the previous dispatch ended on an explicit context-limit failure.
+   * An ordinary failure keeps the mapping: that task may have had side effects,
+   * and re-running it in a new session is not a retry the caller asked for.
+   * A cwd change is an ERROR (a session's workspace is fixed at creation); the
+   * mapping is left untouched so the caller can retry or pass new_session.
+   *
+   * @returns {{action: 'create'|'resume', mode: string, sessionId: string, turns: number}}
+   */
+  planSharedSession(chatId, cwdPath, newSession, maxTurns) {
+    const create = (mode) => ({ action: 'create', mode, sessionId: `session-${randomUUID()}`, turns: 0 });
+    if (newSession) return create('new_session_requested');
+    const stored = readSharedSession(chatId);
+    if (stored === undefined) return create('new');
+    if (stored.cwd !== undefined && stored.cwd !== cwdPath) {
+      const error = new Error(
+        `this codex chat is bound to DSH session ${stored.sessionId} in ${stored.cwd}, but this dispatch asks for ${cwdPath}. `
+        + 'A shared session keeps the workspace it was created in, so it cannot move. '
+        + 'Pass new_session: true to start a new session in the new workspace.',
+      );
+      error.code = 'E_SHARED_CWD';
+      error.sessionId = stored.sessionId;
+      error.boundCwd = stored.cwd;
+      throw error;
+    }
+    if (stored.contextLimit) return create('context_limit');
+    if (stored.turns >= maxTurns) return create('max_turns');
+    return { action: 'resume', mode: 'resume', sessionId: stored.sessionId, turns: stored.turns };
+  }
+
+  /**
+   * Persist the chat's mapping for the session this job just used. Called only
+   * after the transcript was flushed, so the stored id can actually be resumed.
+   */
+  recordSharedSession(chatId, job, turns, contextLimit = false) {
+    writeSharedSession(chatId, { sessionId: job.sessionId, cwd: job.cwd, turns, contextLimit });
+    job.sessionTurns = turns;
+  }
+
+  /**
+   * A managed dispatch's workspace lock dies with its run chain: release it
+   * here (idempotent) and let the freed workspace drain the waiting queues.
+   * The lock is held past the status flip on purpose — a terminal status is
+   * not proof that the runtime stopped writing.
+   */
+  releaseCwdFor(job) {
+    const lock = job?.cwdLock;
+    if (lock === undefined) return;
+    job.cwdLock = undefined;
+    try { lock.release?.(); } catch { /* best effort */ }
+    this.drainAllQueues();
+  }
+
+  /** Give every chat with a waiting entry a chance to advance its FIFO. */
+  drainAllQueues() {
+    for (const chatId of [...this.chatQueues.keys()]) this.drainChatQueue(chatId);
   }
 
   /** One interval for every job in this process; cheap and unref'd. */
@@ -550,7 +1170,14 @@ export class WorkerRegistry {
       try { disposal = Promise.resolve(handle?.dispose?.()); }
       catch { disposal = Promise.resolve(); }
       disposal
-        .then(() => { job.disposing = false; this.publish(); })
+        .then(() => {
+          job.disposing = false;
+          // The runtime really stopped: if the run chain had already settled,
+          // this is the release point for the chat (see maybeReleaseChat).
+          this.maybeReleaseChat(job);
+          this.releaseCwdFor(job);
+          this.publish();
+        })
         .catch(() => { /* keep disposing=true: the runtime may still be alive */ });
       for (const w of job.waiters.splice(0)) w();
     }
@@ -589,7 +1216,9 @@ export class WorkerRegistry {
   async wait(id, timeoutMs) {
     const job = this.jobs.get(id);
     if (!job) return undefined;
-    if (job.status !== 'running') return job;
+    // 'queued' is NOT terminal: an enqueued dispatch keeps waiting, and its
+    // waiters survive the activation because the job object is the same one.
+    if (job.status !== 'running' && job.status !== 'queued') return job;
     let timer;
     let resolveWaiter;
     const waiter = new Promise((res) => { resolveWaiter = res; job.waiters.push(res); });
@@ -614,6 +1243,24 @@ export class WorkerRegistry {
   async cancel(id) {
     const job = this.jobs.get(id);
     if (!job) return undefined;
+    // A queued entry never started, so there is no runtime to stop: drop it
+    // from the FIFO and settle it. Activation will not pick it up again.
+    if (job.status === 'queued') {
+      this.dequeue(job);
+      job.status = 'cancelled';
+      // Tell an in-flight activation to stop before it creates a runtime.
+      job.cancelled = true;
+      job.stopReason = 'cancelled';
+      job.error = 'cancelled by request before it started';
+      job.endedAt = new Date().toISOString();
+      job.disposing = false;
+      job.runSettled = true;
+      this.releaseCwdFor(job);
+      this.releaseChatFor(job);
+      this.publish();
+      for (const w of job.waiters.splice(0)) w();
+      return job;
+    }
     if (job.status === 'running') {
       job.status = 'cancelled';
       job.stopReason = 'cancelled';
@@ -630,8 +1277,12 @@ export class WorkerRegistry {
         ]);
       } catch {}
       // A timed-out/rejected dispose is NOT proof the runtime stopped: keep
-      // disposing=true so hubViewTerminal() cannot release the cwd lock.
+      // disposing=true so hubViewTerminal() cannot release the cwd lock, and so
+      // the chat claim stays held until that disposal really finishes.
       if (hadHandle && disposed) job.disposing = false;
+      this.maybeReleaseChat(job);
+      // Only a stopped runtime may hand the workspace to the next writer.
+      if (job.disposing !== true) this.releaseCwdFor(job);
       this.publish();
       for (const w of job.waiters.splice(0)) w();
     }
@@ -639,10 +1290,35 @@ export class WorkerRegistry {
   }
 
   async dispose() {
+    this.disposed = true;
     if (this.watchdog) { clearInterval(this.watchdog); this.watchdog = undefined; }
+    if (this.queueTimers) {
+      for (const timer of this.queueTimers.values()) clearTimeout(timer);
+      this.queueTimers.clear();
+    }
+    // Queued entries never started: they are settled (not run) so their
+    // waiters stop and nothing drains them after the hub is gone.
+    for (const [chatId, queue] of [...this.chatQueues.entries()]) {
+      for (const job of queue.splice(0)) {
+        job.status = 'cancelled';
+        job.stopReason = 'cancelled';
+        job.error = 'the hub was disposed before this queued dispatch started';
+        job.endedAt = new Date().toISOString();
+        job.disposing = false;
+        job.runSettled = true;
+        this.releaseCwdFor(job);
+        for (const w of job.waiters.splice(0)) w();
+      }
+      this.chatQueues.delete(chatId);
+    }
+    this.draining.clear();
     for (const job of this.jobs.values()) {
+      if (job.status === 'queued') await this.cancel(job.id);
       if (job.status === 'running') { try { await job.handle?.dispose(); } catch {} }
     }
+    // Every runtime above has stopped by now, so no chat session is being
+    // driven anymore; the map is per-process state and goes with it.
+    this.chatLocks.clear();
   }
 }
 
@@ -929,7 +1605,7 @@ export async function apply(ctx) {
       handler: (req, res) => {
         const rejection = requestRejectionFor(ctx, req);
         if (rejection !== undefined) return sendJson(res, rejection, { ok: false, error: rejection === 401 ? 'authentication required' : 'forbidden' });
-        return sendJson(res, 200, { ok: true, service: 'dsh-adapter-hub' });
+        return sendJson(res, 200, { ok: true, service: 'dsh-adapter-hub', shared_queue: true });
       },
     }));
 
@@ -1029,6 +1705,13 @@ export async function apply(ctx) {
           }
           if (req.method === 'POST' && parts.length === 0) {
             const payload = await readBody(req);
+            // queue_shared: FIFO behind this codex chat's previous dispatch
+            // instead of refusing the dispatch. Without the flag (and without
+            // a chat id) the old behaviour is untouched.
+            if (payload?.queue_shared === true && typeof payload?.codex_thread_id === 'string' && payload.codex_thread_id.trim() !== '') {
+              const job = hub.enqueueShared(payload);
+              return sendJson(res, 200, { ok: true, job: hub.view(job), queued: true });
+            }
             const job = await hub.spawn(payload);
             return sendJson(res, 200, { ok: true, job: hub.view(job) });
           }
@@ -1051,7 +1734,9 @@ export async function apply(ctx) {
                 });
               }
               const events = (live.events ?? []).filter((e) => e.seq > after);
-              if (events.length > 0 || live.status !== 'running' || Date.now() >= deadline) {
+              // 'queued' keeps the poll waiting too: the entry can still start
+              // and produce events, so an early return would read as terminal.
+              if (events.length > 0 || (live.status !== 'running' && live.status !== 'queued') || Date.now() >= deadline) {
                 return sendJson(res, 200, {
                   ok: true,
                   status: live.status,

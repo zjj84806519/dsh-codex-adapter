@@ -4,12 +4,14 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { startJob, waitJob, cancelJob, listJobs, getJob, jobView } from './jobs.mjs';
-import { hubAvailable, hub } from './hub-client.mjs';
+import { hubAvailable, hub, hubSupportsSharedQueue } from './hub-client.mjs';
 import { startCliJob } from './cli-workers.mjs';
 import { listProfiles, resolveProfile } from './worker-profiles.mjs';
 import { readInheritedOrigin, extendOrigin, DEFAULT_ORIGIN_DEPTH_LIMIT } from './origin-guard.mjs';
 import { acquireCwdLock, releaseCwdLockByJobId, updateCwdLockHolder, getCwdLocks, settledHubLockIds, hubViewTerminal, CwdLockError } from './cwd-lock.mjs';
 import { hubSpawnSpec } from './dispatch-spec.mjs';
+import { CODEX_CHAT_ID, codexChatId } from './codex-chat-id.mjs';
+import { contextLimitExceeded } from './shared-sessions.mjs';
 import { resolveWorkerCwd } from './paths.mjs';
 import { detectOrchestrator } from './process-info.mjs';
 import { prepareSandboxTemp } from './sandbox-temp.mjs';
@@ -24,6 +26,8 @@ const tierSchema = z.enum(['flash', 'pro']).optional().describe('Worker model ti
 const effortSchema = z.enum(['off', 'high', 'max']).optional().describe('Reasoning effort for the worker. Omit to use the session default. With worker= it only applies when passed explicitly and the profile supports it (agy maps to low/medium/high).');
 const workerSchema = z.string().optional().describe('Named CLI worker profile (e.g. "agy" or "grok"). Explicit opt-in only: set it when the user explicitly asks for that external coding CLI, never as a default. When set, dispatch bypasses tier/mode and runs the task through that CLI; the profile pins backend×model×effort. See dsh_worker_config output, worker_profiles field, for the available profiles.');
 const allowConcurrentCwdSchema = z.boolean().optional().describe('Allow this dispatch even though another running worker already holds the same cwd (workspace) lock. Default false: concurrent writers corrupt a shared repo, so the second dispatch is refused with the holder info instead of queueing. Set true only for read-only tasks.');
+const codexThreadIdSchema = z.string().regex(CODEX_CHAT_ID).optional().describe('Root Codex chat UUID. In Hub mode, Codex supplies this automatically. Pass it explicitly only when the client does not forward Codex chat metadata or the caller supplies the root chat ID.');
+const newSessionSchema = z.boolean().optional().describe('Start a new DSH Hub session for this Codex chat. Omit unless the user explicitly requests a new session.');
 
 // Session-level configuration. This MCP server process lives exactly as long
 // as one Claude Code / Codex session, so plain memory IS session scope.
@@ -200,7 +204,7 @@ async function resolveMode() {
 
 server.registerTool('dsh_run_worker', {
   title: 'Run DSH worker (blocking)',
-  description: 'Run one DSH (DeepSeek Harness) coding agent task and block until it finishes. Tier guidance: flash for mechanical, well-scoped work (single-file edits, lookups, formatting); pro for multi-file changes, debugging, and design judgment. The task string must be self-contained: the worker has zero conversation context, so include absolute paths, exact acceptance criteria, and constraints. Set worker="agy" or "grok" only when the user explicitly asks for that CLI, never as a default. Guardrails refuse (never queue) worker→worker recursion beyond the origin-chain depth cap and a second writer on the same cwd; allow_concurrent_cwd: true only for read-only tasks.',
+  description: 'Run one DSH (DeepSeek Harness) coding agent task and block until it finishes. Tier guidance: flash for mechanical, well-scoped work (single-file edits, lookups, formatting); pro for multi-file changes, debugging, and design judgment. In Hub mode calls from the same Codex chat can continue one DSH session across tiers. Include absolute paths, acceptance criteria, and constraints. Set worker="agy" or "grok" only when the user explicitly asks for that CLI, never as a default. Guardrails refuse (never queue) worker→worker recursion beyond the origin-chain depth cap and a second writer on the same cwd; allow_concurrent_cwd: true only for read-only tasks.',
   inputSchema: {
     task: z.string().describe('Full task description for the worker, self-contained'),
     tier: tierSchema,
@@ -209,13 +213,16 @@ server.registerTool('dsh_run_worker', {
     cwd: z.string().optional().describe('Workspace directory for the worker. Relative paths resolve against the caller\'s current workspace; "." or "current" mean the current workspace. Omit for the current workspace.'),
     timeout_seconds: z.number().int().positive().max(7200).optional(),
     allow_concurrent_cwd: allowConcurrentCwdSchema,
+    codex_thread_id: codexThreadIdSchema,
+    new_session: newSessionSchema,
   },
-}, async ({ task, tier, effort, worker, cwd, timeout_seconds, allow_concurrent_cwd }) => {
+}, async ({ task, tier, effort, worker, cwd, timeout_seconds, allow_concurrent_cwd, codex_thread_id, new_session }, extra) => {
   if (!sessionConfig.enabled) return dispatchDisabled();
   const workDir = resolveWorkerCwd(cwd);
   const e = effort ?? sessionConfig.default_effort;
   const timeout = timeout_seconds ?? sessionConfig.default_timeout_seconds;
   const depthLimit = depthLimitNow();
+  const codexThreadId = codexChatId(codex_thread_id, extra?._meta ?? extra?.requestInfo?._meta);
 
   // CLI profile dispatch: worker= names a profile and bypasses the
   // hub/standalone tier logic entirely (no tier policy, no escalation — the
@@ -237,13 +244,14 @@ server.registerTool('dsh_run_worker', {
     return text(view);
   }
 
-  const runOnce = async (t) => {
+  const runOnce = async (t, newSession) => {
     if ((await resolveMode()) === 'hub') {
       const origin = extendOrigin({ inherited: INHERITED_ORIGIN, backend: 'hub', cwd: workDir, source: ORCHESTRATOR, depthLimit });
       if (!origin.ok) return { refusal: originRefusal(origin) };
+      const hubManagesCwd = Boolean(codexThreadId) && await hubSupportsSharedQueue();
       let lock;
       try {
-        lock = await acquireDispatchLock({ cwd: workDir, backend: 'hub', mode: 'hub', allowConcurrent: !!allow_concurrent_cwd });
+        if (!hubManagesCwd) lock = await acquireDispatchLock({ cwd: workDir, backend: 'hub', mode: 'hub', allowConcurrent: !!allow_concurrent_cwd });
       } catch (err) {
         if (err instanceof CwdLockError) return { refusal: text({ error: err.message, rejected_by: 'cwd-lock', holder: err.holder }) };
         throw err;
@@ -254,11 +262,12 @@ server.registerTool('dsh_run_worker', {
           task, tier: t, effort: e, cwd: workDir, source: ORCHESTRATOR,
           preset: presetForTier(t), timeoutSeconds: timeout,
           binding: bindingForTier(t), origin: origin.origin, allowConcurrentCwd: !!allow_concurrent_cwd,
+          codexThreadId, newSession, hubManagesCwd,
         }));
-        if (lock.holder) updateCwdLockHolder({ cwd: workDir, jobId: spawned.id });
+        if (lock?.holder) updateCwdLockHolder({ cwd: workDir, jobId: spawned.id });
         rememberHubOrigin(spawned.id, origin.origin);
       } catch (err) {
-        lock.release();
+        lock?.release();
         throw err;
       }
       // The hub client slices this wait internally; a single request that
@@ -290,7 +299,7 @@ server.registerTool('dsh_run_worker', {
   };
 
   const firstTier = applyTierPolicy(tier);
-  let res = await runOnce(firstTier);
+  let res = await runOnce(firstTier, new_session);
   if (res.refusal) return res.refusal;
   let job = res.view;
   if (job.status === 'running') return text({ ...job, note: `still running after ${timeout}s; poll with dsh_worker_result` });
@@ -298,6 +307,7 @@ server.registerTool('dsh_run_worker', {
   // Escalate on evidence, not prediction: a failed flash run retries once on
   // pro — unless the policy pins the tier to flash.
   if (job.status === 'failed' && sessionConfig.escalate_on_failure
+      && !(codexThreadId && contextLimitExceeded(job))
       && firstTier === 'flash' && sessionConfig.tier_policy !== 'flash-only') {
     const firstError = job.error ?? job.stopReason ?? 'unknown failure';
     res = await runOnce('pro');
@@ -393,17 +403,22 @@ server.registerTool('dsh_worker_config', {
 
 server.registerTool('dsh_spawn_worker', {
   title: 'Spawn DSH worker (async)',
-  description: 'Start a DSH (DeepSeek Harness) coding agent in the background and return immediately with a job id — use it to fan out several workers in parallel. The spawn response carries claims, not results: always fetch each job\'s final result later with dsh_worker_result. Same tier guidance as dsh_run_worker: flash for mechanical, well-scoped work, pro for multi-file changes and debugging. The task string must be self-contained (absolute paths, acceptance criteria, constraints) — the worker sees nothing of your conversation. worker="agy" or "grok" only when the user explicitly asks for that CLI, never a default. Guardrails refuse (never queue) origin-chain recursion and a second writer on the same cwd; allow_concurrent_cwd: true only for read-only fan-out.',
+  description: 'Start a DSH (DeepSeek Harness) coding agent in the background and return immediately with a job id. Tasks for a shared Codex chat queue in submission order. Use independent_session for a separate Hub session. The spawn response carries claims, not results: always fetch each job\'s final result later with dsh_worker_result. Same tier guidance as dsh_run_worker: flash for mechanical, well-scoped work, pro for multi-file changes and debugging. In Hub mode the same Codex chat can continue one DSH session across tiers, and can submit multiple background tasks for that transcript. worker="agy" or "grok" only when the user explicitly asks for that CLI, never a default. Guardrails refuse (never queue) origin-chain recursion and a second writer on the same cwd; allow_concurrent_cwd: true only for read-only fan-out.',
   inputSchema: {
-    task: z.string().describe('Full task description for the worker, self-contained — the worker has no conversation context, so include absolute paths, acceptance criteria and constraints'),
+    task: z.string().describe('Full task description for the worker, including absolute paths, acceptance criteria and constraints'),
     tier: tierSchema,
     effort: effortSchema,
     worker: workerSchema,
     cwd: z.string().optional().describe('Workspace directory for the worker. Relative paths resolve against the caller\'s current workspace; "." or "current" mean the current workspace. Omit for the current workspace.'),
     allow_concurrent_cwd: allowConcurrentCwdSchema,
+    codex_thread_id: codexThreadIdSchema,
+    new_session: newSessionSchema,
+    independent_session: z.boolean().optional().describe('Run in a separate DSH Hub session without changing the shared Codex chat session. Cannot be combined with new_session. Workspace concurrency rules still apply.'),
   },
-}, async ({ task, tier, effort, worker, cwd, allow_concurrent_cwd }) => {
+}, async ({ task, tier, effort, worker, cwd, allow_concurrent_cwd, codex_thread_id, new_session, independent_session }, extra) => {
   if (!sessionConfig.enabled) return dispatchDisabled();
+  if (independent_session && new_session) throw new Error('independent_session and new_session are mutually exclusive');
+  if (independent_session && worker) throw new Error('independent_session requires a DSH Hub worker');
   const workDir = resolveWorkerCwd(cwd);
   const depthLimit = depthLimitNow();
   // This tool starts the job and returns immediately, so the cap is the
@@ -427,9 +442,11 @@ server.registerTool('dsh_spawn_worker', {
   if ((await resolveMode()) === 'hub') {
     const origin = extendOrigin({ inherited: INHERITED_ORIGIN, backend: 'hub', cwd: workDir, source: ORCHESTRATOR, depthLimit });
     if (!origin.ok) return originRefusal(origin);
+    const codexThreadId = independent_session ? undefined : codexChatId(codex_thread_id, extra?._meta ?? extra?.requestInfo?._meta);
+    const queueShared = Boolean(codexThreadId) && await hubSupportsSharedQueue();
     let lock;
     try {
-      lock = await acquireDispatchLock({ cwd: workDir, backend: 'hub', mode: 'hub', allowConcurrent: !!allow_concurrent_cwd });
+      if (!queueShared) lock = await acquireDispatchLock({ cwd: workDir, backend: 'hub', mode: 'hub', allowConcurrent: !!allow_concurrent_cwd });
     } catch (err) {
       if (err instanceof CwdLockError) return text({ error: err.message, rejected_by: 'cwd-lock', holder: err.holder });
       throw err;
@@ -440,16 +457,18 @@ server.registerTool('dsh_spawn_worker', {
         task, tier: t, effort: e, cwd: workDir, source: ORCHESTRATOR,
         preset: presetForTier(t), timeoutSeconds: timeout,
         binding: bindingForTier(t), origin: origin.origin, allowConcurrentCwd: !!allow_concurrent_cwd,
+        codexThreadId, newSession: new_session, queueShared,
       }));
-      if (lock.holder) updateCwdLockHolder({ cwd: workDir, jobId: spawned.id });
+      if (lock?.holder) updateCwdLockHolder({ cwd: workDir, jobId: spawned.id });
       rememberHubOrigin(spawned.id, origin.origin);
     } catch (err) {
-      lock.release();
+      lock?.release();
       throw err;
     }
     attachOrigin(spawned, spawned.id);
     return text(spawned);
   }
+  if (independent_session) throw new Error('independent_session requires a DSH Hub worker');
   const origin = extendOrigin({ inherited: INHERITED_ORIGIN, backend: 'standalone', cwd: workDir, source: ORCHESTRATOR, depthLimit });
   if (!origin.ok) return originRefusal(origin);
   try {
@@ -540,7 +559,7 @@ server.registerTool('dsh_worker_watch', {
 
 server.registerTool('dsh_worker_cancel', {
   title: 'Cancel DSH worker',
-  description: 'Cancel a running worker job: terminates its runtime process and releases its cwd lock. Use it when a workspace lock is held by a job that is stuck or no longer needed, so a new dispatch to that cwd can proceed.',
+  description: 'Cancel a queued or running worker job. Cancelling a running job releases the workspace lock after its runtime stops. Use it when a workspace lock is held by a job that is stuck or no longer needed, so a new dispatch to that cwd can proceed.',
   inputSchema: { job_id: z.string() },
 }, async ({ job_id }) => {
   if (job_id.startsWith('hub-')) {

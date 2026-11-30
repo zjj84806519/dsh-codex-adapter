@@ -142,6 +142,7 @@ export const GLOBAL_CONFIG_DEFAULTS = {
   // Hub jobs are failed when the session emits no event for this long; a
   // tool path that awaits forever must not hold a workspace indefinitely.
   stall_timeout_seconds: 600,
+  codex_session_max_turns: 48,
   hub_url: 'http://127.0.0.1:3080',
   // auto = orchestrator picks the tier; flash-only / pro-only clamp every
   // dispatch to one tier at the tool layer regardless of what was requested.
@@ -222,6 +223,7 @@ export function applyGlobalConfigPatch(current, patch) {
   const numeric = {
     default_timeout_seconds: [1, 7200],
     stall_timeout_seconds: [1, 86_400],
+    codex_session_max_turns: [1, 10_000],
     caps_ttl_seconds: [1, 86_400],
   };
   const shapes = {

@@ -165,7 +165,7 @@ export function getCwdLocks() {
  * workspace during the disposal window.
  */
 export function hubViewTerminal(view) {
-  return Boolean(view) && view.status !== 'running' && view.disposing !== true;
+  return Boolean(view) && view.status !== 'running' && view.status !== 'queued' && view.disposing !== true;
 }
 
 /**

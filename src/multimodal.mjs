@@ -16,8 +16,8 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { readCredentialRef } from './model-caps.mjs';
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync } from 'node:fs';
-import { join, isAbsolute, dirname } from 'node:path';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync, copyFileSync, readdirSync } from 'node:fs';
+import { join, isAbsolute, dirname, extname, delimiter } from 'node:path';
 import { homedir } from 'node:os';
 import { tr, setLang } from './i18n.mjs';
 
@@ -74,11 +74,9 @@ function killTree(child) {
   } catch { try { child.kill('SIGKILL'); } catch {} }
 }
 
-function run(cmd, args, { timeoutMs, cwd } = {}) {
-  // spawn with stdin ignored: several agent CLIs (codex in particular) behave
-  // differently when handed an open interactive stdin pipe.
+function run(cmd, args, { timeoutMs, cwd, input } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { cwd, env: process.env, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
+    const child = spawn(cmd, args, { cwd, env: process.env, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
     let out = '', err = '', settled = false, timer;
     const finish = (error, value) => {
       if (settled) return;
@@ -96,6 +94,11 @@ function run(cmd, args, { timeoutMs, cwd } = {}) {
     child.stdout.on('data', (c) => { out = (out + c).slice(-1_000_000); });
     child.stderr.on('data', (c) => { err = (err + c).slice(-1_000_000); });
     child.on('error', (e) => finish(new Error(`${cmd} spawn failed: ${e.message}`)));
+    if (input !== undefined) {
+      // The child can exit before consuming stdin. Its exit output is more useful than EPIPE.
+      child.stdin.on('error', () => {});
+      child.stdin.end(input, 'utf8');
+    }
     child.on('close', (code, signal) => {
       if (settled) return;
       if (signal) finish(new Error(`${cmd} killed by ${signal} (timeout ${timeoutMs ?? 180_000}ms)\n${err.slice(-400)}`));
@@ -145,10 +148,28 @@ async function describeViaClaude(model, imagePath, question) {
   })).trim();
 }
 
+function codexCommand() {
+  if (process.platform !== 'win32') return 'codex';
+  // An explicit override wins: a desktop install keeps codex.exe in a
+  // version-numbered app-package directory, so guessing that path here would
+  // break on the next Codex update (and name one machine's version).
+  const override = String(process.env.DSH_ADAPTER_CODEX_BIN ?? '').trim();
+  if (override !== '') return override;
+  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+    if (dir && existsSync(join(dir.replace(/^"|"$/g, ''), 'codex.exe'))) return 'codex';
+  }
+  // Bare name: spawn resolves it again and reports a readable ENOENT, which
+  // names the fix (put codex on PATH or set DSH_ADAPTER_CODEX_BIN).
+  return 'codex';
+}
+
 async function describeViaCodex(imagePath, question, model) {
   const prompt = `Look at the attached image and answer concisely: ${question}. Reply with the answer only.`;
-  const modelArgs = model && model !== 'default' ? ['-c', `model="${model}"`] : [];
-  const out = await run('codex', ['exec', '--skip-git-repo-check', ...modelArgs, '-i', imagePath, prompt], { timeoutMs: 180_000 });
+  const modelArgs = model && model !== 'default' ? ['--model', model] : [];
+  // End the variadic image list explicitly and send the prompt on stdin.
+  const out = await run(codexCommand(), ['exec', '--skip-git-repo-check', ...modelArgs, '-i', imagePath, '--', '-'], {
+    input: prompt, timeoutMs: 180_000,
+  });
   const lines = out.trim().split('\n').filter((l) => l.trim() !== '' && !l.startsWith('[20') && !/^(tokens used|codex$|user$|mcp:)/.test(l.trim()));
   return lines.slice(-12).join('\n').trim();
 }
@@ -361,13 +382,38 @@ async function generateViaCustom(entry, prompt, outputPath, size) {
   return requireFreshOutput(outputPath, before, 'custom command', out);
 }
 
+function deliverCodexPng(events, outputPath) {
+  if (extname(outputPath).toLowerCase() !== '.png') return;
+  let threadId;
+  for (const line of events.split('\n')) {
+    let event;
+    try { event = JSON.parse(line); } catch { continue; }
+    if (event.type === 'thread.started') { threadId = event.thread_id; break; }
+  }
+  if (typeof threadId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(threadId)) return;
+
+  // Only inspect the directory assigned to this CLI invocation.
+  const imageDir = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'generated_images', threadId);
+  if (!existsSync(imageDir)) return;
+  const images = readdirSync(imageDir, { withFileTypes: true }).filter(
+    (entry) => entry.isFile() && extname(entry.name).toLowerCase() === '.png',
+  );
+  if (images.length !== 1) throw new Error(`Expected one Codex PNG for thread ${threadId}, found ${images.length}`);
+  const source = join(imageDir, images[0].name);
+  const signature = Buffer.from('89504e470d0a1a0a', 'hex');
+  if (!readFileSync(source).subarray(0, signature.length).equals(signature)) throw new Error('Codex artifact is not a PNG');
+
+  copyFileSync(source, outputPath);
+}
+
 async function generateViaCodex(prompt, outputPath, size) {
-  // Run codex with cwd = the output directory and a relative save path, so the
-  // write lands inside its sandbox's writable root regardless of policy.
-  const { dirname, basename } = await import('node:path');
-  const task = `$imagegen ${prompt}. Save exactly one image to ./${basename(outputPath)} in the current directory.${size ? ` Target size ${size}.` : ''}`;
+  const { basename } = await import('node:path');
+  const task = extname(outputPath).toLowerCase() === '.png'
+    ? `$imagegen Generate exactly one image with the native image tool. ${prompt}.${size ? ` Target size ${size}.` : ''} Leave the PNG in the image tool's default output directory. Do not copy or move the PNG.`
+    : `$imagegen ${prompt}. Save exactly one image to ./${basename(outputPath)} in the current directory.${size ? ` Target size ${size}.` : ''}`;
   const before = fileStamp(outputPath);
-  const out = await run('codex', ['exec', '--skip-git-repo-check', task], { timeoutMs: 480_000, cwd: dirname(outputPath) });
+  const out = await run(codexCommand(), ['exec', '--skip-git-repo-check', '--json', '--', task], { timeoutMs: 480_000, cwd: dirname(outputPath) });
+  if (fileStamp(outputPath) === before) deliverCodexPng(out, outputPath);
   return requireFreshOutput(outputPath, before, 'codex', out);
 }
 
@@ -747,7 +793,7 @@ export function createMultimodalTools(getConfig) {
       const answer = await describeFileWithProvenance(getConfig, imagePath, question);
       // Same convention as generate_image: the provider (and any native→CLI
       // degradation reason) rides the text, plus a dedicated provider field.
-      const text = answer.provider ? `${answer.text}\n(provider: ${answer.provider})` : answer.text;
+      const text = answer.provider ? `${answer.text}\n(provider: ${answer.provider}, model: ${answer.model})` : answer.text;
       return { ok: true, tool: 'describe_image', text, provider: answer.provider };
     },
   };

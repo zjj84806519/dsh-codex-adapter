@@ -50,10 +50,14 @@ Bad: "fix the auth bug". Good: "In /abs/path/repo/src/auth.ts the token refresh 
 
 ## 6. Tool quick reference
 
+For a Codex Flash or Pro dispatch, call `dsh_spawn_worker` once and use the returned `wake` setting. With `quiet`, report the job ID and stop. With `auto_finish`, call `dsh_worker_result` for that ID with `wait_seconds=wake.interval_seconds` and `wake_deadline_ms=wake.deadline_ms`. Repeat only on a checkpoint. When calling through functions.exec, set its first-line yield pragma to the interval in milliseconds plus 4000. On an early host yield or a manual result, hand off the ID and current or last-known status for on-demand queries. The job stays in DSH.
+
+Choose the defaults in DSH Settings → DSH Adapter → Global configuration → Runtime. The default is auto-finish at 120 seconds. `wake_strategy` and `wake_interval_seconds` on spawn apply only to that job. The direct blocking `dsh_run_worker` tool remains available.
+
 | Tool | One line |
 |---|---|
 | `dsh_run_worker` | Run one task and block until it finishes; flash for mechanical work, pro for judgment. |
-| `dsh_spawn_worker` | Start a task in the background for fan-out; returns a job id, not a result. |
+| `dsh_spawn_worker` | Queue or start a task and return its job ID and effective Codex wake policy. |
 | `dsh_worker_status` | Live progress of all jobs plus the cwd advisory locks. |
 | `dsh_worker_result` | Fetch a job's final result, optionally waiting wait_seconds. |
 | `dsh_worker_cancel` | Terminate a running job and release its cwd lock. |

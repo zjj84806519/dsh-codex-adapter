@@ -90,14 +90,22 @@ export const hub = {
     providers: b.providers ?? [],
     bindings: b.bindings ?? null,
   })).catch(() => ({ providers: null, bindings: null, unavailable: true })),
+  // The wake policy the HOST is configured with. A remote MCP process has no
+  // access to the host's config file, so the settings page is otherwise
+  // invisible to it. Resolves to undefined on any failure (hub down, old hub
+  // without the route, slow network): the caller then falls back to its own
+  // configuration, so a stale hub degrades instead of failing a dispatch.
+  wakeConfig: () => call('/config', { signal: AbortSignal.timeout(2000) })
+    .then((b) => b.config ?? undefined)
+    .catch(() => undefined),
   // `waitSeconds = 0` keeps the plain "read it now" semantics; anything longer
   // is served by repeated short waits until the job settles or the budget ends.
-  get: async (id, waitSeconds = 0) => {
+  get: async (id, waitSeconds = 0, signal) => {
     const deadline = Date.now() + waitSeconds * 1000;
     for (;;) {
       const remaining = Math.ceil((deadline - Date.now()) / 1000);
       const slice = waitSeconds <= 0 ? 0 : Math.max(1, Math.min(MAX_POLL_SLICE_SECONDS, remaining));
-      const body = await call(`/jobs/${safeId(id)}?wait=${slice}`);
+      const body = await call(`/jobs/${safeId(id)}?wait=${slice}`, { signal });
       const job = body.job;
       // A foreign shard snapshot is immutable from this process; waiting again
       // would busy-loop until the whole budget expired.

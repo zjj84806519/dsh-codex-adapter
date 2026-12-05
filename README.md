@@ -45,6 +45,10 @@ The orchestrator keeps its own model and its own plan. The work runs on a real D
 - **Multimodal without leaving the harness.** Text-only models get eyes and a brush through the CLIs you already have, through DSH's own providers, or through any OpenAI-compatible endpoint you add.
 - **A board, not a log file.** Live jobs and a durable history are one tab away, with counts, durations and failure reasons.
 
+## S1 / Linux task-end receipts (feature branch)
+
+This branch bundles the durable Hub notify queue, Codex MCP dispatch, and Linux user-service receiver in the same plugin. `wake_strategy: "notify"` explicitly delivers a receipt to the originating chat; existing wake preferences are preserved (set `quiet` for the S1 deployment). Build/pack once and deploy the same package to the DSH host and S1. See [deployment, binding, on/off and rollback instructions](docs/s1-notify.md). Windows Desktop Queue is not enabled by this deployment.
+
 ## Quick start
 
 1. **Install the plugin into DSH**

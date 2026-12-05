@@ -26,19 +26,37 @@ function safeId(id) {
 }
 
 export async function hubAvailable() {
-  if (Date.now() - lastProbe.at < 10_000) return lastProbe.ok;
+  const base = apiBase();
+  if (lastProbe.base === base && Date.now() - lastProbe.at < 10_000) return lastProbe.ok;
   try {
     const token = readHubToken();
-    const res = await fetch(`${apiBase()}/ping`, {
+    const res = await fetch(`${base}/ping`, {
       signal: AbortSignal.timeout(800),
       ...(token ? { headers: { 'x-dsh-adapter-token': token } } : {}),
     });
     const body = await res.json();
-    lastProbe = { at: Date.now(), ok: res.ok && body?.service === 'dsh-adapter-hub' };
+    lastProbe = {
+      base,
+      at: Date.now(),
+      ok: res.ok && body?.service === 'dsh-adapter-hub',
+      sharedQueue: body?.shared_queue === true,
+      // A hub old enough to lack the task-end notification queue must be
+      // refused for an explicit notify dispatch BEFORE a task is created.
+      notifyQueue: body?.notify_queue === true,
+    };
   } catch {
-    lastProbe = { at: Date.now(), ok: false };
+    lastProbe = { base, at: Date.now(), ok: false };
   }
   return lastProbe.ok;
+}
+
+export async function hubSupportsSharedQueue() {
+  return (await hubAvailable()) && lastProbe.sharedQueue === true;
+}
+
+/** Whether the reachable hub has the durable task-end notification queue. */
+export async function hubSupportsNotifyQueue() {
+  return (await hubAvailable()) && lastProbe.notifyQueue === true;
 }
 
 async function call(path, init) {
@@ -77,6 +95,8 @@ export const hub = {
     body: JSON.stringify(spec),
   }).then((b) => b.job),
   list: () => call('/jobs').then((b) => b.jobs),
+  wakeConfig: () => call('/config', { signal: AbortSignal.timeout(2000) })
+    .then((b) => b.config ?? undefined).catch(() => undefined),
   // The LLM routes the HOST has configured. Only the hub can answer this: the
   // MCP server is a separate process with no ctx.llm. Returns [] rather than
   // throwing when the hub is too old to serve the route, so a stale hub
@@ -87,16 +107,16 @@ export const hub = {
   })).catch(() => ({ providers: null, bindings: null, unavailable: true })),
   // `waitSeconds = 0` keeps the plain "read it now" semantics; anything longer
   // is served by repeated short waits until the job settles or the budget ends.
-  get: async (id, waitSeconds = 0) => {
+  get: async (id, waitSeconds = 0, signal) => {
     const deadline = Date.now() + waitSeconds * 1000;
     for (;;) {
       const remaining = Math.ceil((deadline - Date.now()) / 1000);
       const slice = waitSeconds <= 0 ? 0 : Math.max(1, Math.min(MAX_POLL_SLICE_SECONDS, remaining));
-      const body = await call(`/jobs/${safeId(id)}?wait=${slice}`);
+      const body = await call(`/jobs/${safeId(id)}?wait=${slice}`, { signal });
       const job = body.job;
       // A foreign shard snapshot is immutable from this process; waiting again
       // would busy-loop until the whole budget expired.
-      if (body.foreign || job.status !== 'running' || waitSeconds <= 0 || Date.now() >= deadline) return job;
+      if (body.foreign || (job.status !== 'running' && job.status !== 'queued') || waitSeconds <= 0 || Date.now() >= deadline) return job;
     }
   },
   cancel: (id) => call(`/jobs/${safeId(id)}/cancel`, { method: 'POST' }).then((b) => b.job),

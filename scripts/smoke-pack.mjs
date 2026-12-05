@@ -259,7 +259,11 @@ console.log('[smoke:pack] package.json guard OK: 0 @deepseek-ai/* peers; all ' +
 // dropped the client, MCP manifest or legal notice. The host loads lib/client.js
 // from the package export and Claude Code reads .mcp.json, so both are contract.
 const REQUIRED_FILES = [
-  'lib/client.js', 'lib/server.mjs', '.mcp.json',
+  'lib/client.js', 'lib/server.mjs', 'lib/mapped-server.mjs', '.mcp.json',
+  'src/notify/receiver.mjs', 'src/notify/queue.mjs', 'src/attached-worker-turn.mjs',
+  'src/notify/s1-mcp-setup.mjs', 'scripts/install-notify.mjs',
+  'scripts/install-s1-notify.mjs', 'scripts/configure-s1-mcp.mjs',
+  'docs/s1-notify.md',
   '.claude-plugin/plugin.json', '.claude-plugin/marketplace.json',
   'cordis.patch.yml', 'worker.cordis.yml', 'NOTICE',
 ];
@@ -281,6 +285,11 @@ console.log('[smoke:pack] payload guard OK: client, MCP manifest, plugin manifes
 // failing means an installed copy dies at startup - the issue #1 scenario.
 const srcInfo = await handshake('src/server.mjs', '[smoke:pack] 4/5 src/server.mjs (installed copy)');
 const libInfo = await handshake('lib/server.mjs', '[smoke:pack] 5/5 lib/server.mjs (installed copy)');
+await handshake('lib/mapped-server.mjs', '[smoke:pack] Remote SSH wrapper (installed copy)');
+for (const script of ['install-s1-notify.mjs', 'configure-s1-mcp.mjs']) {
+  const help = run(process.execPath, [join(installDir, 'node_modules', PKG_NAME, 'scripts', script), '--help'], { cwd: installDir });
+  if (!help.includes('Usage:')) fail(script + ' did not expose its installation help');
+}
 if (srcInfo.version !== libInfo.version) {
   fail('version mismatch: src/server.mjs reports ' + srcInfo.version + ' but lib/server.mjs reports ' + libInfo.version + ' - run npm run build:mcp');
 }

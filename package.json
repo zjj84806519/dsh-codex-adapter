@@ -28,10 +28,14 @@
     "version:bump": "node scripts/bump-version.mjs",
     "prepack": "npm run build && npm run smoke:cwd && npm run smoke:mcp",
     "prepublishOnly": "npm test && npm run smoke:mcp && npm run smoke:pack",
-    "test": "node --test tests/*.test.mjs",
+    "test": "node --import ./test-isolation-preload.mjs --test tests/*.test.mjs",
+    "test:raw": "node --test tests/*.test.mjs",
     "caps:sync": "node scripts/sync-model-caps.mjs",
     "verify": "node scripts/verify-wpc10-client.mjs && node scripts/verify-wpc14-proc-endpoints.mjs",
-    "github:releases": "node scripts/sync-github-releases.mjs"
+    "github:releases": "node scripts/sync-github-releases.mjs",
+    "notify:s1": "node scripts/install-s1-notify.mjs",
+    "mcp:s1:configure": "node scripts/configure-s1-mcp.mjs",
+    "test:s1": "node --import ./test-isolation-preload.mjs --test tests/notify-*.test.mjs tests/s1-*.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.17.5",
@@ -133,7 +137,8 @@
     "README.*.md",
     "LICENSE",
     "docs/images",
-    "NOTICE"
+    "NOTICE",
+    "docs/s1-notify.md"
   ],
   "publishConfig": {
     "access": "public"

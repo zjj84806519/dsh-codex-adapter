@@ -4,15 +4,19 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { startJob, waitJob, cancelJob, listJobs, getJob, jobView } from './jobs.mjs';
-import { hubAvailable, hub } from './hub-client.mjs';
+import { hubAvailable, hub, hubSupportsSharedQueue, hubSupportsNotifyQueue } from './hub-client.mjs';
 import { startCliJob } from './cli-workers.mjs';
 import { listProfiles, resolveProfile } from './worker-profiles.mjs';
 import { readInheritedOrigin, extendOrigin, DEFAULT_ORIGIN_DEPTH_LIMIT } from './origin-guard.mjs';
 import { acquireCwdLock, releaseCwdLockByJobId, updateCwdLockHolder, getCwdLocks, settledHubLockIds, hubViewTerminal, CwdLockError } from './cwd-lock.mjs';
 import { hubSpawnSpec } from './dispatch-spec.mjs';
+import { CODEX_CHAT_ID, codexChatId } from './codex-chat-id.mjs';
+import { resolveWakePolicy, wakeWaitResult, wakeWaitSeconds } from './codex-wake.mjs';
+import { contextLimitExceeded, normalizeChatThreadId } from './shared-sessions.mjs';
 import { resolveWorkerCwd } from './paths.mjs';
 import { detectOrchestrator } from './process-info.mjs';
 import { prepareSandboxTemp } from './sandbox-temp.mjs';
+import { requireNotifyReady, newDispatchId, writeLocalRoute, readNotifyBinding } from './notify/receiver-binding.mjs';
 
 // A custom TEMP without inheritable FullControl breaks every sandboxed command;
 // switch to the plugin's own directory before any dispatch.
@@ -24,6 +28,8 @@ const tierSchema = z.enum(['flash', 'pro']).optional().describe('Worker model ti
 const effortSchema = z.enum(['off', 'high', 'max']).optional().describe('Reasoning effort for the worker. Omit to use the session default. With worker= it only applies when passed explicitly and the profile supports it (agy maps to low/medium/high).');
 const workerSchema = z.string().optional().describe('Named CLI worker profile (e.g. "agy" or "grok"). Explicit opt-in only: set it when the user explicitly asks for that external coding CLI, never as a default. When set, dispatch bypasses tier/mode and runs the task through that CLI; the profile pins backend×model×effort. See dsh_worker_config output, worker_profiles field, for the available profiles.');
 const allowConcurrentCwdSchema = z.boolean().optional().describe('Allow this dispatch even though another running worker already holds the same cwd (workspace) lock. Default false: concurrent writers corrupt a shared repo, so the second dispatch is refused with the holder info instead of queueing. Set true only for read-only tasks.');
+const codexThreadIdSchema = z.string().regex(CODEX_CHAT_ID).optional().describe('Root Codex chat UUID. In Hub mode, Codex supplies this automatically. Pass it explicitly only when the client does not forward Codex chat metadata or the caller supplies the root chat ID.');
+const newSessionSchema = z.boolean().optional().describe('Start a new DSH Hub session for this Codex chat. Omit unless the user explicitly requests a new session.');
 
 // Session-level configuration. This MCP server process lives exactly as long
 // as one Claude Code / Codex session, so plain memory IS session scope.
@@ -200,7 +206,7 @@ async function resolveMode() {
 
 server.registerTool('dsh_run_worker', {
   title: 'Run DSH worker (blocking)',
-  description: 'Run one DSH (DeepSeek Harness) coding agent task and block until it finishes. Tier guidance: flash for mechanical, well-scoped work (single-file edits, lookups, formatting); pro for multi-file changes, debugging, and design judgment. The task string must be self-contained: the worker has zero conversation context, so include absolute paths, exact acceptance criteria, and constraints. Set worker="agy" or "grok" only when the user explicitly asks for that CLI, never as a default. Guardrails refuse (never queue) worker→worker recursion beyond the origin-chain depth cap and a second writer on the same cwd; allow_concurrent_cwd: true only for read-only tasks.',
+  description: 'Run one DSH (DeepSeek Harness) coding agent task and block until it finishes. Tier guidance: flash for mechanical, well-scoped work (single-file edits, lookups, formatting); pro for multi-file changes, debugging, and design judgment. In Hub mode calls from the same Codex chat can continue one DSH session across tiers. Include absolute paths, acceptance criteria, and constraints. Set worker="agy" or "grok" only when the user explicitly asks for that CLI, never as a default. Guardrails refuse (never queue) worker→worker recursion beyond the origin-chain depth cap and a second writer on the same cwd; allow_concurrent_cwd: true only for read-only tasks.',
   inputSchema: {
     task: z.string().describe('Full task description for the worker, self-contained'),
     tier: tierSchema,
@@ -209,13 +215,16 @@ server.registerTool('dsh_run_worker', {
     cwd: z.string().optional().describe('Workspace directory for the worker. Relative paths resolve against the caller\'s current workspace; "." or "current" mean the current workspace. Omit for the current workspace.'),
     timeout_seconds: z.number().int().positive().max(7200).optional(),
     allow_concurrent_cwd: allowConcurrentCwdSchema,
+    codex_thread_id: codexThreadIdSchema,
+    new_session: newSessionSchema,
   },
-}, async ({ task, tier, effort, worker, cwd, timeout_seconds, allow_concurrent_cwd }) => {
+}, async ({ task, tier, effort, worker, cwd, timeout_seconds, allow_concurrent_cwd, codex_thread_id, new_session }, extra) => {
   if (!sessionConfig.enabled) return dispatchDisabled();
   const workDir = resolveWorkerCwd(cwd);
   const e = effort ?? sessionConfig.default_effort;
   const timeout = timeout_seconds ?? sessionConfig.default_timeout_seconds;
   const depthLimit = depthLimitNow();
+  const codexThreadId = codexChatId(codex_thread_id, extra?._meta ?? extra?.requestInfo?._meta);
 
   // CLI profile dispatch: worker= names a profile and bypasses the
   // hub/standalone tier logic entirely (no tier policy, no escalation — the
@@ -237,13 +246,14 @@ server.registerTool('dsh_run_worker', {
     return text(view);
   }
 
-  const runOnce = async (t) => {
+  const runOnce = async (t, newSession) => {
     if ((await resolveMode()) === 'hub') {
       const origin = extendOrigin({ inherited: INHERITED_ORIGIN, backend: 'hub', cwd: workDir, source: ORCHESTRATOR, depthLimit });
       if (!origin.ok) return { refusal: originRefusal(origin) };
+      const hubManagesCwd = Boolean(codexThreadId) && await hubSupportsSharedQueue();
       let lock;
       try {
-        lock = await acquireDispatchLock({ cwd: workDir, backend: 'hub', mode: 'hub', allowConcurrent: !!allow_concurrent_cwd });
+        if (!hubManagesCwd) lock = await acquireDispatchLock({ cwd: workDir, backend: 'hub', mode: 'hub', allowConcurrent: !!allow_concurrent_cwd });
       } catch (err) {
         if (err instanceof CwdLockError) return { refusal: text({ error: err.message, rejected_by: 'cwd-lock', holder: err.holder }) };
         throw err;
@@ -254,11 +264,12 @@ server.registerTool('dsh_run_worker', {
           task, tier: t, effort: e, cwd: workDir, source: ORCHESTRATOR,
           preset: presetForTier(t), timeoutSeconds: timeout,
           binding: bindingForTier(t), origin: origin.origin, allowConcurrentCwd: !!allow_concurrent_cwd,
+          codexThreadId, newSession, hubManagesCwd,
         }));
-        if (lock.holder) updateCwdLockHolder({ cwd: workDir, jobId: spawned.id });
+        if (lock?.holder) updateCwdLockHolder({ cwd: workDir, jobId: spawned.id });
         rememberHubOrigin(spawned.id, origin.origin);
       } catch (err) {
-        lock.release();
+        lock?.release();
         throw err;
       }
       // The hub client slices this wait internally; a single request that
@@ -290,7 +301,7 @@ server.registerTool('dsh_run_worker', {
   };
 
   const firstTier = applyTierPolicy(tier);
-  let res = await runOnce(firstTier);
+  let res = await runOnce(firstTier, new_session);
   if (res.refusal) return res.refusal;
   let job = res.view;
   if (job.status === 'running') return text({ ...job, note: `still running after ${timeout}s; poll with dsh_worker_result` });
@@ -298,6 +309,7 @@ server.registerTool('dsh_run_worker', {
   // Escalate on evidence, not prediction: a failed flash run retries once on
   // pro — unless the policy pins the tier to flash.
   if (job.status === 'failed' && sessionConfig.escalate_on_failure
+      && !(codexThreadId && contextLimitExceeded(job))
       && firstTier === 'flash' && sessionConfig.tier_policy !== 'flash-only') {
     const firstError = job.error ?? job.stopReason ?? 'unknown failure';
     res = await runOnce('pro');
@@ -393,30 +405,53 @@ server.registerTool('dsh_worker_config', {
 
 server.registerTool('dsh_spawn_worker', {
   title: 'Spawn DSH worker (async)',
-  description: 'Start a DSH (DeepSeek Harness) coding agent in the background and return immediately with a job id — use it to fan out several workers in parallel. The spawn response carries claims, not results: always fetch each job\'s final result later with dsh_worker_result. Same tier guidance as dsh_run_worker: flash for mechanical, well-scoped work, pro for multi-file changes and debugging. The task string must be self-contained (absolute paths, acceptance criteria, constraints) — the worker sees nothing of your conversation. worker="agy" or "grok" only when the user explicitly asks for that CLI, never a default. Guardrails refuse (never queue) origin-chain recursion and a second writer on the same cwd; allow_concurrent_cwd: true only for read-only fan-out.',
+  description: 'Start a DSH coding agent and return immediately with a job ID. For Codex Flash/Pro, follow the returned wake policy: quiet reports the ID immediately; auto_finish calls dsh_worker_result with the same ID, wait_seconds=wake.interval_seconds, and wake_deadline_ms=wake.deadline_ms. Only repeat on a checkpoint. With functions.exec set yield_time_ms to the interval in milliseconds plus 4000. If the host yields early, hand off the ID for on-demand checks without resubmitting. Tasks for a shared Codex chat queue in submission order. Use independent_session for a separate Hub session. Flash is for well-scoped work; Pro is for debugging and multi-file changes. worker="agy" or "grok" is explicit opt-in. Origin cycles and conflicting workspace writers are refused; allow_concurrent_cwd is for read-only fan-out.',
   inputSchema: {
-    task: z.string().describe('Full task description for the worker, self-contained — the worker has no conversation context, so include absolute paths, acceptance criteria and constraints'),
+    task: z.string().describe('Full task description for the worker, including absolute paths, acceptance criteria and constraints'),
     tier: tierSchema,
     effort: effortSchema,
     worker: workerSchema,
     cwd: z.string().optional().describe('Workspace directory for the worker. Relative paths resolve against the caller\'s current workspace; "." or "current" mean the current workspace. Omit for the current workspace.'),
     allow_concurrent_cwd: allowConcurrentCwdSchema,
+    codex_thread_id: codexThreadIdSchema,
+    new_session: newSessionSchema,
+    independent_session: z.boolean().optional().describe('Run in a separate DSH Hub session without changing the shared Codex chat session. Cannot be combined with new_session. Workspace concurrency rules still apply.'),
+    wake_strategy: z.enum(['auto_finish', 'quiet', 'notify']).optional().describe('Override the wake strategy for this job only. The spawn tool still returns immediately. "notify" hands the terminal receipt back to THIS chat from the Hub queue (survives restarts, cancels and timeouts) and requires a configured receiver on this host and a Hub with the notification queue; it is refused before any task is created otherwise. "quiet" returns the job ID only; "auto_finish" keeps the periodic check-in.'),
+    wake_interval_seconds: z.number().int().min(30).max(120).optional().describe('Override the Codex auto-finish check interval for this job only.'),
   },
-}, async ({ task, tier, effort, worker, cwd, allow_concurrent_cwd }) => {
+}, async ({ task, tier, effort, worker, cwd, allow_concurrent_cwd, codex_thread_id, new_session, independent_session, wake_strategy, wake_interval_seconds }, extra) => {
   if (!sessionConfig.enabled) return dispatchDisabled();
+  if (independent_session && new_session) throw new Error('independent_session and new_session are mutually exclusive');
+  if (independent_session && worker) throw new Error('independent_session requires a DSH Hub worker');
   const workDir = resolveWorkerCwd(cwd);
   const depthLimit = depthLimitNow();
   // This tool starts the job and returns immediately, so the cap is the
   // session default (there is no per-call timeout_seconds in its schema).
   const timeout = sessionConfig.default_timeout_seconds;
+  const localConfig = readGlobalConfig();
+  // Existing Hub/local preferences keep their precedence. notify is an
+  // explicit per-call option; installing the receiver does not change defaults.
+  const wakeFor = (hubConfig = {}) => resolveWakePolicy({
+    explicitStrategy: wake_strategy, explicitInterval: wake_interval_seconds,
+    hubConfig, localConfig, timeout,
+  });
+  const resolveStrategy = (hubConfig = {}) => wakeFor(hubConfig).strategy;
   if (worker) {
     // CLI profile dispatch; no hub/standalone involvement, no tier policy.
+    // A CLI worker has no hub job id and the hub owns the only durable queue,
+    // so notify is refused here instead of silently degrading to quiet.
+    if (resolveStrategy() === 'notify') {
+      return text({
+        error: 'wake_strategy "notify" is not available for CLI worker profiles (worker=): the task-end receipt '
+          + 'queue lives in the DSH hub, which a CLI job never enters. Use a flash/pro tier dispatch, or quiet/auto_finish.',
+      });
+    }
     const profile = resolveProfile(worker);
     const origin = extendOrigin({ inherited: INHERITED_ORIGIN, backend: profile.backend, cwd: workDir, source: ORCHESTRATOR, depthLimit });
     if (!origin.ok) return originRefusal(origin);
     try {
       const job = await startCliJob({ worker, task, cwd: workDir, timeoutMs: timeout * 1000, source: ORCHESTRATOR, effort, origin: origin.origin, allowConcurrentCwd: !!allow_concurrent_cwd });
-      return text(jobView(job));
+      return text({ ...jobView(job), wake: wakeFor() });
     } catch (err) {
       if (err instanceof CwdLockError) return text({ error: err.message, rejected_by: 'cwd-lock', holder: err.holder });
       throw err;
@@ -424,37 +459,123 @@ server.registerTool('dsh_spawn_worker', {
   }
   const t = applyTierPolicy(tier);
   const e = effort ?? sessionConfig.default_effort;
-  if ((await resolveMode()) === 'hub') {
+  const mode = await resolveMode();
+  // The ORIGINAL chat id, resolved unconditionally: it is the delivery
+  // address of a task-end receipt and has nothing to do with which DSH session
+  // or workspace the worker uses. independent_session below drops it from the
+  // session plan only, so an independent worker still reports back to the chat
+  // that asked for it.
+  const originChatId = codexChatId(codex_thread_id, extra?._meta ?? extra?.requestInfo?._meta);
+  const strategy = resolveStrategy(mode === 'hub' ? await hub.wakeConfig() : {});
+  // Everything notify needs is checked BEFORE a task exists: a missing receiver
+  // binding, standalone mode or an old hub must fail here, not leave a running
+  // worker whose receipt has nowhere to go.
+  let notifyBinding;
+  if (strategy === 'notify') {
+    try {
+      notifyBinding = requireNotifyReady({ mode, hubSupportsNotify: mode === 'hub' && await hubSupportsNotifyQueue() });
+    } catch (err) {
+      return text({ error: err?.message ?? String(err), rejected_by: 'notify-precondition', wake_strategy: 'notify' });
+    }
+  }
+  if (mode === 'hub') {
     const origin = extendOrigin({ inherited: INHERITED_ORIGIN, backend: 'hub', cwd: workDir, source: ORCHESTRATOR, depthLimit });
     if (!origin.ok) return originRefusal(origin);
+    const codexThreadId = independent_session ? undefined : originChatId;
+    const queueShared = Boolean(codexThreadId) && await hubSupportsSharedQueue();
+    // Persist the dispatch -> receiver/chat route locally BEFORE the hub is
+    // asked to create anything: the hub returns a task id only after the job
+    // exists, so this is the last moment at which a crash in between can still
+    // be recognised as "that chat is owed a receipt".
+    // A notify dispatch is undeliverable without a chat to report to. The adapter
+    // is the only place that KNOWS the originating chat, so it must refuse here —
+    // before writing a local route or asking the hub to create anything — rather
+    // than shipping a job whose receipt has no destination.
+    if (notifyBinding !== undefined && normalizeChatThreadId(originChatId) === undefined) {
+      return text({
+        error: 'wake_strategy "notify" needs the originating Codex chat id, but this call carried no usable '
+          + 'codex_thread_id. Pass codex_thread_id explicitly, or use quiet/auto_finish.',
+        rejected_by: 'notify-precondition',
+        wake_strategy: 'notify',
+      });
+    }
+    const notifyTargetChat = normalizeChatThreadId(originChatId);
+    const notifyDispatchId = notifyBinding === undefined ? undefined : newDispatchId();
+    if (notifyDispatchId !== undefined) {
+      try {
+        writeLocalRoute({
+          dispatchId: notifyDispatchId,
+          receiverId: notifyBinding.receiverId,
+          codexThreadId: originChatId,
+          cwd: workDir,
+          source: ORCHESTRATOR,
+        });
+      } catch (err) {
+        return text({
+          error: `notify was requested but its dispatch route could not be persisted, so nothing was started: ${err?.message ?? err}`,
+          rejected_by: 'notify-precondition',
+        });
+      }
+    }
     let lock;
     try {
-      lock = await acquireDispatchLock({ cwd: workDir, backend: 'hub', mode: 'hub', allowConcurrent: !!allow_concurrent_cwd });
+      if (!queueShared) lock = await acquireDispatchLock({ cwd: workDir, backend: 'hub', mode: 'hub', allowConcurrent: !!allow_concurrent_cwd });
     } catch (err) {
       if (err instanceof CwdLockError) return text({ error: err.message, rejected_by: 'cwd-lock', holder: err.holder });
       throw err;
     }
+    // UI preferences live on the Hub and can change between dispatches.
+    const wake = wakeFor(wake_strategy && wake_interval_seconds ? undefined : await hub.wakeConfig());
     let spawned;
     try {
       spawned = await hub.spawn(hubSpawnSpec({
         task, tier: t, effort: e, cwd: workDir, source: ORCHESTRATOR,
         preset: presetForTier(t), timeoutSeconds: timeout,
         binding: bindingForTier(t), origin: origin.origin, allowConcurrentCwd: !!allow_concurrent_cwd,
+        codexThreadId, newSession: new_session, queueShared,
+        ...(notifyDispatchId === undefined
+          ? {}
+          : {
+            notify: {
+              dispatch_id: notifyDispatchId,
+              receiver_id: notifyBinding.receiverId,
+              // The DELIVERY target, resolved independently of the shared
+              // session below: `codexThreadId` is undefined for
+              // independent_session, but the receipt still belongs to this chat.
+              codex_thread_id: notifyTargetChat,
+            },
+          }),
       }));
-      if (lock.holder) updateCwdLockHolder({ cwd: workDir, jobId: spawned.id });
+      if (lock?.holder) updateCwdLockHolder({ cwd: workDir, jobId: spawned.id });
       rememberHubOrigin(spawned.id, origin.origin);
     } catch (err) {
-      lock.release();
+      lock?.release();
       throw err;
     }
     attachOrigin(spawned, spawned.id);
-    return text(spawned);
+    return text({
+      ...spawned,
+      wake,
+      // What the caller can rely on for a notify dispatch: the receipt is
+      // queued by the hub at terminal state and delivered to the chat later, so
+      // this response is intentionally NOT a place to wait for a result.
+      ...(notifyDispatchId === undefined ? {} : {
+        notify: {
+          dispatch_id: notifyDispatchId,
+          receiver_id: notifyBinding.receiverId,
+          delivered_to_chat: originChatId ?? null,
+          note: 'the hub queues this task\'s receipt and the receiver delivers it to the chat above; '
+            + 'do not poll for it, and do not re-dispatch the same task.',
+        },
+      }),
+    });
   }
+  if (independent_session) throw new Error('independent_session requires a DSH Hub worker');
   const origin = extendOrigin({ inherited: INHERITED_ORIGIN, backend: 'standalone', cwd: workDir, source: ORCHESTRATOR, depthLimit });
   if (!origin.ok) return originRefusal(origin);
   try {
     const job = await startJob({ task, tier: t, effort: e, cwd: workDir, timeoutMs: timeout * 1000, source: ORCHESTRATOR, origin: origin.origin, allowConcurrentCwd: !!allow_concurrent_cwd, ...bindingForTier(t) });
-    return text(jobView(job));
+    return text({ ...jobView(job), wake: wakeFor() });
   } catch (err) {
     if (err instanceof CwdLockError) return text({ error: err.message, rejected_by: 'cwd-lock', holder: err.holder });
     throw err;
@@ -504,20 +625,31 @@ server.registerTool('dsh_worker_result', {
   inputSchema: {
     job_id: z.string(),
     wait_seconds: z.number().int().min(0).max(7200).default(0).describe('0 = return current state immediately'),
+    wake_deadline_ms: z.number().int().positive().optional().describe('For auto-finish only: pass wake.deadline_ms from the spawn response to cap automatic waiting. The result includes wake_wait with the next action.'),
   },
-}, async ({ job_id, wait_seconds }) => {
+}, async ({ job_id, wait_seconds, wake_deadline_ms }, extra) => {
+  const startedAt = Date.now();
+  const seconds = wake_deadline_ms === undefined
+    ? wait_seconds
+    : wakeWaitSeconds(wait_seconds, wake_deadline_ms, startedAt);
+  const result = (view) => text(wake_deadline_ms === undefined ? view : wakeWaitResult(view, {
+    jobId: job_id, interval: wait_seconds, seconds, startedAt, deadline: wake_deadline_ms, now: Date.now(),
+  }));
   if (job_id.startsWith('hub-')) {
-    if (!(await hubAvailable())) return text({ error: 'hub not reachable' });
-    const view = await hub.get(job_id, wait_seconds).catch((e) => ({ error: e.message }));
+    if (!(await hubAvailable())) return result({ error: 'hub not reachable' });
+    const signal = wake_deadline_ms === undefined ? undefined : AbortSignal.any([
+      extra.signal, AbortSignal.timeout(seconds * 1000 + 2000),
+    ]);
+    const view = await hub.get(job_id, seconds, signal).catch((e) => ({ error: e.message }));
     if (view && view.id) {
       attachOrigin(view, view.id);
       if (hubViewTerminal(view)) releaseCwdLockByJobId(job_id);
     }
-    return text(view);
+    return result(view ?? { error: 'job result unavailable' });
   }
-  if (!getJob(job_id)) return text({ error: `no such job: ${job_id}` });
-  const job = await waitJob(job_id, wait_seconds > 0 ? wait_seconds * 1000 : 1);
-  return text(jobView(job, { withResult: true }));
+  if (!getJob(job_id)) return result({ error: `no such job: ${job_id}` });
+  const job = await waitJob(job_id, seconds > 0 ? seconds * 1000 : 1);
+  return result(jobView(job, { withResult: true }));
 });
 
 
@@ -540,7 +672,7 @@ server.registerTool('dsh_worker_watch', {
 
 server.registerTool('dsh_worker_cancel', {
   title: 'Cancel DSH worker',
-  description: 'Cancel a running worker job: terminates its runtime process and releases its cwd lock. Use it when a workspace lock is held by a job that is stuck or no longer needed, so a new dispatch to that cwd can proceed.',
+  description: 'Cancel a queued or running worker job. Cancelling a running job releases the workspace lock after its runtime stops. Use it when a workspace lock is held by a job that is stuck or no longer needed, so a new dispatch to that cwd can proceed.',
   inputSchema: { job_id: z.string() },
 }, async ({ job_id }) => {
   if (job_id.startsWith('hub-')) {

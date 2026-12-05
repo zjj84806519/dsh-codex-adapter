@@ -71,11 +71,19 @@ test('a throwing connection service fails closed', () => {
 test('every registered hub route applies the connection gate', async () => {
   const { readFileSync } = await import('node:fs');
   const source = readFileSync(new URL('../src/hub/index.mjs', import.meta.url), 'utf8');
-  const routes = (source.match(/webServer\.register\(\{/g) ?? []).length;
-  // One definition plus one call per route.
-  const gates = (source.match(/requestRejectionFor\(ctx, req\)/g) ?? []).length;
-  assert.ok(routes > 0, 'expected the hub to register routes');
-  assert.equal(gates, routes + 1, `${routes} routes must each call requestRejectionFor`);
+  const parts = source.split(/webServer\.register\(\{/).slice(1);
+  assert.ok(parts.length > 0, 'expected the hub to register routes');
+  // The invariant is per route: each one must be able to reject a foreign
+  // caller. A route may legitimately gate MORE than once (a prefix route with
+  // several endpoints, an auth helper plus an admin check), so the assertion is
+  // "at least one" per registration rather than a global arithmetic equality
+  // that silently weakens as soon as one route grows a second endpoint.
+  parts.forEach((block, index) => {
+    assert.match(block, /requestRejectionFor\(ctx, req\)/, `route #${index + 1} does not call requestRejectionFor`);
+  });
+  // And the helper itself must still be defined by the rejection logic, not by
+  // a stub that always allows.
+  assert.match(source, /export function requestRejectionFor\(ctx, req\)/);
 });
 
 test('a real loopback fetch passes; an Origin-bearing request stays rejected', async () => {

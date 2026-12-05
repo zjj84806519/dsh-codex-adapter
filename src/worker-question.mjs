@@ -1,6 +1,7 @@
 /** Stop an unattended worker and hand its unresolved request back to its caller. */
-export function installWorkerQuestionHandoff(agentCtx, job, publish) {
-  agentCtx.on('user-questions/request', (request) => {
+export function installWorkerQuestionHandoff(agentCtx, job, publish, ownsTurn = () => true) {
+  return agentCtx.on('user-questions/request', (request) => {
+    if (!ownsTurn()) return undefined;
     const questions = Array.isArray(request?.questions) ? request.questions.slice(0, 16).map(q => ({
       id: String(q.id ?? '').slice(0, 200),
       question: String(q.question ?? '').slice(0, 4000),

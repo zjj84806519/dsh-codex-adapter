@@ -18,7 +18,7 @@ test('a temp root that inherits full control is used unchanged', () => {
 test('a temp root without inheritable full control switches to the plugin directory', () => {
   const d = chooseTempRoot({ ...base, inheritableFullControl: false });
   assert.equal(d.switched, true);
-  assert.equal(d.root, 'C:\\Users\\u\\AppData\\Local\\dsh-adapter\\temp');
+  assert.equal(d.root, join(base.localAppData, 'dsh-adapter', 'temp'));
 });
 
 test('non-Windows platforms keep the system temp root', () => {

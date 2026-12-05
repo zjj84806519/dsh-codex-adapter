@@ -45,6 +45,10 @@
 - **多模态不离开 harness。** 纯文本模型通过你已有的 CLI、DSH 自己的 provider，或任意 OpenAI 兼容端点获得“眼睛”和“画笔”。
 - **有看板，不只是日志。** 实时任务与持久历史在同一个 tab 里，带数量、耗时和失败原因。
 
+## S1 / Linux 任务结束自动回执（功能分支）
+
+本分支在同一插件包内提供 Hub 持久通知队列、Codex MCP 派发与 Linux 用户接收器。显式使用 `wake_strategy: "notify"` 向原聊天投递回执，保留既有唤醒策略（S1 部署设为 `quiet`）。构建一次，同包部署 DSH 宿主和 S1；详见[从头部署、绑定、开关与回滚](docs/s1-notify.md)。此部署不启用 Windows Desktop Queue。
+
 ## 快速开始
 
 1. **把插件装进 DSH**

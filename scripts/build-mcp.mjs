@@ -19,7 +19,7 @@
 // output to the build machine's node version.
 
 import { build } from 'esbuild';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, copyFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -41,3 +41,6 @@ await build({
   logLevel: 'info',
 });
 
+
+// Remote SSH uses the same freshly built MCP beside this wrapper.
+copyFileSync(join(ROOT, 'src', 'remote', 'mapped-server.mjs'), join(ROOT, 'lib', 'mapped-server.mjs'));
